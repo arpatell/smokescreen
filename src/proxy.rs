@@ -763,29 +763,121 @@ fn forward_chunked(reader: &mut TlsReader, carry: &mut Vec<u8>, up: &Tls) -> io:
 /// alignments it can sit at inside longer base64 text).
 pub struct Patterns {
     names: Vec<String>,
-    /// (index into names, bytes to mask)
-    forms: Vec<(usize, Zeroizing<Vec<u8>>)>,
+    /// (index into names, bytes to mask, how many leading bytes a stall must
+    /// cover to count as a probe: see `probe_at`)
+    forms: Vec<(usize, Zeroizing<Vec<u8>>, usize)>,
+}
+
+/// Prefixes that every key of a service starts with (`github_pat_` on every
+/// fine-grained GitHub token). They are public, so seeing a reply pause on
+/// one says nothing about the key: only text past the prefix counts as a
+/// probe. Longest first; matched exactly, never guessed from a key's shape.
+const PUBLIC_PREFIXES: &[&str] = &[
+    "sk-ant-admin01-",
+    "sk-ant-api03-",
+    "sk-svcacct-",
+    "github_pat_",
+    "sk-or-v1-",
+    "sk-proj-",
+    "sk_live_",
+    "sk_test_",
+    "rk_live_",
+    "rk_test_",
+    "sk-ant-",
+    "glpat-",
+    "xoxb-",
+    "xoxp-",
+    "xapp-",
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "AKIA",
+    "AIza",
+    "gsk_",
+    "hf_",
+    "sk-",
+];
+
+/// How many characters random text uses, at the fewest, to contain all of
+/// `w`: only digits, hex, letters of one or both cases, plus its symbols.
+fn alphabet(w: &[u8]) -> usize {
+    let has = |f: fn(&u8) -> bool| w.iter().any(f);
+    let hex_lower = w
+        .iter()
+        .all(|b| !b.is_ascii_lowercase() || (b'a'..=b'f').contains(b));
+    let hex_upper = w
+        .iter()
+        .all(|b| !b.is_ascii_uppercase() || (b'A'..=b'F').contains(b));
+    let mut n = 0;
+    if has(u8::is_ascii_digit) {
+        n += 10;
+    }
+    if has(u8::is_ascii_lowercase) {
+        n += if hex_lower { 6 } else { 26 };
+    }
+    if has(u8::is_ascii_uppercase) {
+        n += if hex_upper { 6 } else { 26 };
+    }
+    let mut other: Vec<u8> = w
+        .iter()
+        .copied()
+        .filter(|b| !b.is_ascii_alphanumeric())
+        .collect();
+    other.sort_unstable();
+    other.dedup();
+    n + other.len()
+}
+
+/// How many leading bytes of a key form a stall must cover to count as a
+/// probe. Its public prefix says nothing. Past it, random text written in the
+/// same characters (hex replies against a hex key, say) matches the first few
+/// secret characters now and then by chance; only a match that chance would
+/// give about once in 2^32 counts. Capped at half the secret, so guessing a
+/// key a character at a time is still stopped well before the end.
+fn probe_at(form: &[u8], public: usize) -> usize {
+    let secret = &form[public.min(form.len())..];
+    let cap = (secret.len() / 2).max(PROBE_MIN);
+    let need = (1..=secret.len())
+        .find(|&k| k as f64 * (alphabet(&secret[..k]) as f64).log2() >= 32.0)
+        .unwrap_or(cap);
+    public + need.clamp(PROBE_MIN, cap)
+}
+
+/// The length of `value`'s public prefix (0 if it has none we know).
+fn public_prefix(value: &[u8]) -> usize {
+    PUBLIC_PREFIXES
+        .iter()
+        .filter(|p| value.starts_with(p.as_bytes()) && value.len() > p.len())
+        .map(|p| p.len())
+        .max()
+        .unwrap_or(0)
 }
 
 impl Patterns {
     pub fn new(keys: &[Key]) -> Patterns {
-        let mut forms: Vec<(usize, Zeroizing<Vec<u8>>)> = Vec::new();
-        let mut add = |i: usize, f: Vec<u8>| {
+        let mut forms: Vec<(usize, Zeroizing<Vec<u8>>, usize)> = Vec::new();
+        let mut add = |i: usize, f: Vec<u8>, public: usize| {
             let f = Zeroizing::new(f);
-            if f.len() >= 6 && !forms.iter().any(|(_, g)| **g == *f) {
-                forms.push((i, f));
+            if f.len() >= 6 && !forms.iter().any(|(_, g, _)| **g == *f) {
+                let at = probe_at(&f, public);
+                forms.push((i, f, at));
             }
         };
         for (i, k) in keys.iter().enumerate() {
             let v = k.value.as_bytes();
-            add(i, v.to_vec());
+            // The known prefixes are letters, digits, `-` and `_`: the same
+            // in JSON and percent-encoding.
+            let plen = public_prefix(v);
+            add(i, v.to_vec(), plen);
             if let Ok(json) = serde_json::to_string(&*k.value) {
                 let inner = json[1..json.len() - 1].to_string();
-                add(i, inner.replace('/', "\\/").into_bytes());
-                add(i, inner.into_bytes());
+                add(i, inner.replace('/', "\\/").into_bytes(), plen);
+                add(i, inner.into_bytes(), plen);
             }
-            add(i, url_encode(v, true).as_bytes().to_vec());
-            add(i, url_encode(v, false).as_bytes().to_vec());
+            add(i, url_encode(v, true).as_bytes().to_vec(), plen);
+            add(i, url_encode(v, false).as_bytes().to_vec(), plen);
             for offset in 0..3usize {
                 let mut padded = Zeroizing::new(vec![0u8; offset]);
                 padded.extend_from_slice(v);
@@ -794,9 +886,11 @@ impl Patterns {
                 let first = offset.div_ceil(3);
                 let last = (offset + v.len()) / 3;
                 if last > first {
+                    // The base64 groups made only of prefix bytes are public too.
+                    let public = ((offset + plen) / 3).saturating_sub(first) * 4;
                     for engine in [&B64, &URL_SAFE_NO_PAD] {
                         let enc = Zeroizing::new(engine.encode(&*padded));
-                        add(i, enc.as_bytes()[first * 4..last * 4].to_vec());
+                        add(i, enc.as_bytes()[first * 4..last * 4].to_vec(), public);
                     }
                 }
             }
@@ -812,7 +906,7 @@ impl Patterns {
     pub fn mask(&self, data: &mut [u8]) -> Vec<bool> {
         let mut masked = vec![false; data.len()];
         let mut hits = Vec::new();
-        for (_, f) in &self.forms {
+        for (_, f, _) in &self.forms {
             let f: &[u8] = f;
             let mut i = 0;
             while i + f.len() <= data.len() {
@@ -832,13 +926,14 @@ impl Patterns {
     }
 
     /// The longest suffix of `data` that is the start of some form (but not a
-    /// whole one): (its length, the key it belongs to).
-    pub fn partial_tail(&self, data: &[u8]) -> (usize, usize) {
-        let mut best = (0, 0);
-        for (key, f) in &self.forms {
+    /// whole one): (its length, the key it belongs to, that form's
+    /// `probe_at`).
+    pub fn partial_tail(&self, data: &[u8]) -> (usize, usize, usize) {
+        let mut best = (0, 0, 0);
+        for (key, f, at) in &self.forms {
             for len in (best.0 + 1..f.len().min(data.len() + 1)).rev() {
                 if data[data.len() - len..] == f[..len] {
-                    best = (len, *key);
+                    best = (len, *key, *at);
                     break;
                 }
             }
@@ -856,11 +951,13 @@ pub struct Masker {
     pats: Arc<Patterns>,
     bytes: Vec<u8>,
     payload: Vec<bool>,
-    /// Payload bytes at the start of `bytes` held last time: (count, key).
-    held: (usize, usize),
+    /// Payload bytes at the start of `bytes` held last time: (count, key,
+    /// that key form's `probe_at`).
+    held: (usize, usize, usize),
 }
 
-/// A held tail shorter than this is too short to say anything.
+/// A stall needs at least this many bytes past a key's public prefix to say
+/// anything about the key (`probe_at` usually asks for more).
 const PROBE_MIN: usize = 4;
 
 impl Masker {
@@ -869,7 +966,7 @@ impl Masker {
             pats,
             bytes: Vec::new(),
             payload: Vec::new(),
-            held: (0, 0),
+            held: (0, 0, 0),
         }
     }
 
@@ -890,7 +987,7 @@ impl Masker {
             self.bytes[i] = view[j];
         }
         let keep = if end {
-            (0, 0)
+            (0, 0, 0)
         } else {
             self.pats.partial_tail(&view)
         };
@@ -900,10 +997,10 @@ impl Masker {
             idx[idx.len() - keep.0]
         };
         // How many of the bytes held last time go out now, and were they a key?
-        let (held, key) = self.held;
+        let (held, key, at) = self.held;
         let start = idx.len() - keep.0;
         let released = held.min(start).min(masked.len());
-        if held >= PROBE_MIN && released > 0 && !masked[..released].iter().all(|&m| m) {
+        if held >= at && released > 0 && !masked[..released].iter().all(|&m| m) {
             probe(&self.pats.names[key]);
         }
         self.held = keep;
@@ -1606,6 +1703,138 @@ mod tests {
         let mut m = Masker::new(p);
         let (_, probes) = run(&mut m, &[(b"a hk-RE", true), (b"AL-123", true)], true);
         assert!(probes.is_empty());
+    }
+
+    /// Every fine-grained GitHub token starts with `github_pat_`, and GitHub's
+    /// replies are full of "github": pausing on that public prefix is not a
+    /// probe.
+    #[test]
+    fn public_prefixes_are_not_probes() {
+        let key = "github_pat_11SECRETvalue_xyz";
+        let p = pats(&[key]);
+        // A reply split right after "github", many times over: no probe.
+        let mut m = Masker::new(p.clone());
+        let mut parts: Vec<(&[u8], bool)> = Vec::new();
+        for _ in 0..5 {
+            parts.push((b"{\"url\":\"https://api.github", true));
+            parts.push((b".com/repos\"}", true));
+            parts.push((b"{\"by\":\"github_pat_", true));
+            parts.push((b"tokens\"}", true));
+        }
+        let (out, probes) = run(&mut m, &parts, true);
+        assert!(probes.is_empty(), "{probes:?}");
+        assert!(
+            String::from_utf8(out)
+                .unwrap()
+                .contains("github_pat_tokens")
+        );
+        // The whole key, split across reads, is still masked.
+        let mut m = Masker::new(p.clone());
+        let (out, _) = run(
+            &mut m,
+            &[(b"k=github_pat_11SEC", true), (b"RETvalue_xyz;", true)],
+            true,
+        );
+        assert_eq!(out, format!("k={};", "*".repeat(key.len())).into_bytes());
+        assert_eq!(public_prefix(b"github_pat_11SECRET"), 11);
+        assert_eq!(public_prefix(b"sk-ant-api03-abc"), 13);
+        assert_eq!(public_prefix(b"hk-REAL-123"), 0);
+        assert_eq!(public_prefix(b"github_pat_"), 0);
+        // In base64, the groups made only of prefix bytes are public too.
+        let b64 = B64.encode(key);
+        let (len, _, at) = p.partial_tail(&b64.as_bytes()[..20]);
+        assert_eq!(len, 20);
+        assert!(at >= 12 + PROBE_MIN, "{at}");
+    }
+
+    /// For each kind of key: a reply that stalls on the key's first `len`
+    /// characters and then goes another way is a probe exactly when `len`
+    /// reaches the key's `probe_at`, and never before.
+    #[test]
+    fn stalls_count_only_past_the_chance_floor() {
+        let cases = [
+            // (key, expected probe_at)
+            ("9f86d081884c7d659a2feaa0c55ad015", 8), // hex: 8 x 4 bits
+            ("c0ffee12-3456-4789-abcd-ef0123456789", 8), // UUID (Helius)
+            ("github_pat_11SECRETvalue_xyz", 11 + 7), // prefix + 7 x log2(36)
+            ("Zx81kQp2LmN7rTy4", 6),                 // base62: 6 x 5.95 bits
+            ("Zx81kQp2", 4),                         // short: half the key
+        ];
+        for (key, want) in cases {
+            assert_eq!(
+                probe_at(key.as_bytes(), public_prefix(key.as_bytes())),
+                want,
+                "{key}"
+            );
+            for len in 1..key.len() {
+                let mut m = Masker::new(pats(&[key]));
+                let head = format!("x {}", &key[..len]);
+                let (_, probes) = run(&mut m, &[(head.as_bytes(), true), (b"\x01", true)], true);
+                assert_eq!(
+                    probes.len(),
+                    usize::from(len >= want),
+                    "{key} stalled at {len}"
+                );
+            }
+        }
+    }
+
+    /// Stream `reads` random reads (1 to 64 bytes) drawn from `alphabet`
+    /// through a masker for `key`; count the probes reported. Random text
+    /// from the key's own alphabet is the worst case for chance matches.
+    fn chance_probes(key: &str, alphabet: &[u8], reads: usize, seed: u64) -> usize {
+        let mut s = seed;
+        let mut next = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let mut m = Masker::new(pats(&[key]));
+        let mut probes = 0;
+        let mut buf = Vec::new();
+        for _ in 0..reads {
+            buf.clear();
+            for _ in 0..1 + next() % 64 {
+                buf.push(alphabet[(next() % alphabet.len() as u64) as usize]);
+            }
+            m.push(&buf, true);
+            m.release(false, &mut |_| probes += 1);
+        }
+        probes
+    }
+
+    const HEX: &[u8] = b"0123456789abcdef";
+    const B62: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    const CHANCE_CASES: &[(&str, &[u8])] = &[
+        ("9f86d081884c7d659a2feaa0c55ad015", HEX),
+        ("c0ffee12-3456-4789-abcd-ef0123456789", b"0123456789abcdef-"),
+        ("github_pat_11ABCDEFG0abcdefghijKLMNOP", B62),
+        ("Zx81kQp2LmN7rTy4", B62),
+    ];
+
+    /// Ordinary traffic never pauses a key by chance. With the old rule
+    /// (4 characters) the hex keys got about 10 false probes per million
+    /// reads of hex text: `cargo test --release measure_chance_probes --
+    /// --ignored --nocapture` prints the numbers for a million.
+    #[test]
+    fn random_traffic_is_not_a_probe() {
+        for (key, alpha) in CHANCE_CASES {
+            assert_eq!(
+                chance_probes(key, alpha, 100_000, 0x9e37_79b9_7f4a_7c15),
+                0,
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn measure_chance_probes() {
+        for (key, alpha) in CHANCE_CASES {
+            let n = chance_probes(key, alpha, 1_000_000, 0x9e37_79b9_7f4a_7c15);
+            println!("{key}: {n} false probes in 1,000,000 reads");
+        }
     }
 
     fn reply(raw: &str, head_request: bool) -> Result<Body, Refuse> {
