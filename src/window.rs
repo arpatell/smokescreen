@@ -542,6 +542,8 @@ impl App {
                 return;
             };
             let window = Rc::new(window);
+            // Hide the window from screen capture (Windows, macOS).
+            #[cfg(any(windows, target_os = "macos"))]
             {
                 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
                 if let Ok(h) = window.window_handle() {

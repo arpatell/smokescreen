@@ -34,7 +34,7 @@ pub fn untrust_ca() {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 fn sha1_hex(der: &[u8]) -> String {
     let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY, der);
     d.as_ref().iter().map(|b| format!("{b:02x}")).collect()
@@ -108,10 +108,12 @@ pub fn lock_cli() -> Result<()> {
 }
 
 pub use imp::{
-    autostart_install, autostart_remove, cursor_in_window, exclude_from_capture, input_from_person,
-    is_physical_device, listener_is_genuine, set_global_env, spawn_detached, trusted_smk_certs,
-    untrust_hash,
+    autostart_install, autostart_remove, cursor_in_window, input_from_person, is_physical_device,
+    listener_is_genuine, set_global_env, spawn_detached, trusted_smk_certs, untrust_hash,
 };
+
+#[cfg(any(windows, target_os = "macos"))]
+pub use imp::exclude_from_capture;
 
 #[cfg(windows)]
 pub use imp::{path_add, path_remove};
@@ -156,7 +158,12 @@ mod imp {
 
     /// Apply an SDDL DACL to a kernel object (OW = OWNER RIGHTS, which also
     /// takes away the owner's implicit right to rewrite the permissions).
-    unsafe fn set_dacl(handle: windows_sys::Win32::Foundation::HANDLE, sddl: &str) -> Result<()> {
+    /// `what` names the object in the error, to tell the steps of the lock apart.
+    unsafe fn set_dacl(
+        handle: windows_sys::Win32::Foundation::HANDLE,
+        sddl: &str,
+        what: &str,
+    ) -> Result<()> {
         unsafe {
             let (sd, dacl) = parse_sddl(sddl)?;
             let rc = SetSecurityInfo(
@@ -170,7 +177,7 @@ mod imp {
             );
             LocalFree(sd as _);
             if rc != 0 {
-                return Err(format!("could not lock the process (error {rc})"));
+                return Err(format!("could not lock the process ({what}: error {rc})"));
             }
         }
         Ok(())
@@ -230,7 +237,9 @@ mod imp {
                     let t = OpenThread(WRITE_DAC, 0, te.th32ThreadID);
                     // A thread that exited since the snapshot can't be opened: fine.
                     if !t.is_null() {
-                        if let Err(e) = set_dacl(t, THREAD_SDDL) {
+                        if let Err(e) =
+                            set_dacl(t, THREAD_SDDL, &format!("thread {}", te.th32ThreadID))
+                        {
                             result = Err(e);
                         }
                         CloseHandle(t);
@@ -257,6 +266,7 @@ mod imp {
             set_dacl(
                 GetCurrentProcess(),
                 "D:P(A;;0x00101401;;;OW)(A;;0x001FFFFF;;;SY)",
+                "process",
             )?;
             let mut token = std::ptr::null_mut();
             if new_objects {
@@ -287,7 +297,7 @@ mod imp {
             // exists now; threads made later get the token's default above.
             // Others keep only the rights to wait on them and read basic
             // information: never to suspend them or read or set their registers.
-            set_dacl(GetCurrentThread(), THREAD_SDDL)?;
+            set_dacl(GetCurrentThread(), THREAD_SDDL, "main thread")?;
             lock_all_threads()?;
             // Refuse global window hooks, AppInit DLLs, IMEs and Winsock LSPs:
             // the ways a same-user program could load code into a GUI process.
@@ -989,8 +999,8 @@ mod imp {
         Ok(())
     }
 
+    #[cfg(target_os = "macos")]
     pub fn exclude_from_capture(_ns_view: isize) {
-        #[cfg(target_os = "macos")]
         unsafe {
             use std::ffi::{c_char, c_void};
             #[link(name = "objc")]
