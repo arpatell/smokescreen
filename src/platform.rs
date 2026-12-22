@@ -892,9 +892,47 @@ mod imp {
         Ok(())
     }
 
+    /// Give up SeDebugPrivilege for good. With it, an administrator can open
+    /// any process however it is locked; smk never needs it, and without it
+    /// the lock check below sees the safe the way any other program does.
+    fn drop_debug_privilege() {
+        use windows_sys::Win32::Security::{
+            AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW,
+            SE_PRIVILEGE_REMOVED, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+        };
+        use windows_sys::Win32::System::Threading::OpenProcessToken;
+        unsafe {
+            let mut token = std::ptr::null_mut();
+            if OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+                &mut token,
+            ) == 0
+            {
+                return;
+            }
+            let name: Vec<u16> = "SeDebugPrivilege\0".encode_utf16().collect();
+            let mut tp = TOKEN_PRIVILEGES {
+                PrivilegeCount: 1,
+                Privileges: [LUID_AND_ATTRIBUTES {
+                    Luid: std::mem::zeroed(),
+                    Attributes: SE_PRIVILEGE_REMOVED,
+                }],
+            };
+            // Not having the privilege at all (ordinary users) is fine.
+            if LookupPrivilegeValueW(std::ptr::null(), name.as_ptr(), &mut tp.Privileges[0].Luid)
+                != 0
+            {
+                AdjustTokenPrivileges(token, 0, &tp, 0, std::ptr::null_mut(), std::ptr::null_mut());
+            }
+            CloseHandle(token);
+        }
+    }
+
     /// The program listening on smk's port must be this same smk binary, and it
     /// must be locked. Anything else could be an impostor waiting for a key.
     pub fn listener_is_genuine(port: u16) -> Result<()> {
+        drop_debug_privilege();
         let pid = listener_pid(port).ok_or("the safe is not running. Start it: smk start")?;
         unsafe {
             let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
@@ -925,8 +963,13 @@ mod imp {
             let readable = OpenProcess(PROCESS_VM_READ, 0, pid);
             if !readable.is_null() {
                 CloseHandle(readable);
+                let admin = if is_elevated() {
+                    " (smk is running as administrator)"
+                } else {
+                    ""
+                };
                 return Err(format!(
-                    "the program on port {port} is not locked. Not sending it anything."
+                    "the program on port {port} is not locked{admin}. Not sending it anything."
                 ));
             }
         }
