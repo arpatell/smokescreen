@@ -26,11 +26,25 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # Dependencies compiled by an earlier run, keyed on the toolchain and
+      # Cargo.lock; only smk itself is rebuilt.
+      - name: Restore the Rust build cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: test-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: test-${{ runner.os }}-
       - run: rustup component add clippy rustfmt
       - run: cargo fmt --check
-      - run: cargo clippy --locked --all-targets -- -D warnings
+      # Each compiler or clippy error becomes an annotation on the file and line.
+      - run: echo "::add-matcher::.github/rust-problem-matcher.json"
+      - run: cargo clippy --locked --all-targets --message-format=short -- -D warnings
       # The test build (synthetic input, fast work factor) must compile too.
-      - run: cargo clippy --locked --all-targets --features e2e -- -D warnings
+      - run: cargo clippy --locked --all-targets --features e2e --message-format=short -- -D warnings
       - run: cargo test --locked
 
   # Known vulnerabilities in dependencies (RustSec advisory database).
@@ -40,5 +54,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: cargo install cargo-audit --locked
+      # cargo-audit is kept between runs instead of compiled every time.
+      # The advisory database itself is fetched fresh by every audit.
+      - name: Restore cargo-audit
+        id: audit-tool
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cargo-audit
+          key: cargo-audit-0.23.0-${{ runner.os }}
+      - if: steps.audit-tool.outputs.cache-hit != 'true'
+        run: cargo install cargo-audit --locked --version 0.23.0
       - run: cargo audit

@@ -542,6 +542,8 @@ impl App {
                 return;
             };
             let window = Rc::new(window);
+            // Hide the window from screen capture (Windows, macOS).
+            #[cfg(any(windows, target_os = "macos"))]
             {
                 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
                 if let Ok(h) = window.window_handle() {
@@ -757,7 +759,7 @@ impl App {
                     Edit::Sites(n) => {
                         let s = self.take(F::Edit);
                         self.safe
-                            .replace(n, None, Some(&[s.to_string()]))
+                            .replace(n, None, Some(std::slice::from_ref(&*s)))
                             .map(|_| format!("SITES SET FOR {n}"))
                     }
                     Edit::Delete(n) => self.safe.delete(n).map(|_| format!("DELETED {n}")),

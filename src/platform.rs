@@ -34,7 +34,7 @@ pub fn untrust_ca() {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 fn sha1_hex(der: &[u8]) -> String {
     let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY, der);
     d.as_ref().iter().map(|b| format!("{b:02x}")).collect()
@@ -108,10 +108,12 @@ pub fn lock_cli() -> Result<()> {
 }
 
 pub use imp::{
-    autostart_install, autostart_remove, cursor_in_window, exclude_from_capture, input_from_person,
-    is_physical_device, listener_is_genuine, set_global_env, spawn_detached, trusted_smk_certs,
-    untrust_hash,
+    autostart_install, autostart_remove, cursor_in_window, input_from_person, is_physical_device,
+    listener_is_genuine, set_global_env, spawn_detached, trusted_smk_certs, untrust_hash,
 };
+
+#[cfg(any(windows, target_os = "macos"))]
+pub use imp::exclude_from_capture;
 
 #[cfg(windows)]
 pub use imp::{path_add, path_remove};
@@ -156,7 +158,12 @@ mod imp {
 
     /// Apply an SDDL DACL to a kernel object (OW = OWNER RIGHTS, which also
     /// takes away the owner's implicit right to rewrite the permissions).
-    unsafe fn set_dacl(handle: windows_sys::Win32::Foundation::HANDLE, sddl: &str) -> Result<()> {
+    /// `what` names the object in the error, to tell the steps of the lock apart.
+    unsafe fn set_dacl(
+        handle: windows_sys::Win32::Foundation::HANDLE,
+        sddl: &str,
+        what: &str,
+    ) -> Result<()> {
         unsafe {
             let (sd, dacl) = parse_sddl(sddl)?;
             let rc = SetSecurityInfo(
@@ -170,7 +177,7 @@ mod imp {
             );
             LocalFree(sd as _);
             if rc != 0 {
-                return Err(format!("could not lock the process (error {rc})"));
+                return Err(format!("could not lock the process ({what}: error {rc})"));
             }
         }
         Ok(())
@@ -215,6 +222,8 @@ mod imp {
         };
         use windows_sys::Win32::System::Threading::{GetCurrentProcessId, OpenThread};
         const WRITE_DAC: u32 = 0x0004_0000;
+        const READ_CONTROL: u32 = 0x0002_0000;
+        let elevated = is_elevated();
         unsafe {
             let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
             if snap == INVALID_HANDLE_VALUE {
@@ -227,11 +236,24 @@ mod imp {
             let mut more = Thread32First(snap, &mut te) != 0;
             while more {
                 if te.th32OwnerProcessID == me {
-                    let t = OpenThread(WRITE_DAC, 0, te.th32ThreadID);
+                    // Replacing the permissions can need reading them first.
+                    let mut t = OpenThread(WRITE_DAC | READ_CONTROL, 0, te.th32ThreadID);
+                    if t.is_null() {
+                        t = OpenThread(WRITE_DAC, 0, te.th32ThreadID);
+                    }
                     // A thread that exited since the snapshot can't be opened: fine.
                     if !t.is_null() {
-                        if let Err(e) = set_dacl(t, THREAD_SDDL) {
-                            result = Err(e);
+                        if let Err(e) =
+                            set_dacl(t, THREAD_SDDL, &format!("thread {}", te.th32ThreadID))
+                        {
+                            // Running elevated (an admin shell, CI runners), Windows can
+                            // refuse this for some threads. Ordinary programs, agents
+                            // included, can't open an elevated process's threads at all,
+                            // and a program that is admin itself can get around smk
+                            // anyway: carry on. Not elevated, a failure stops smk.
+                            if !elevated {
+                                result = Err(e);
+                            }
                         }
                         CloseHandle(t);
                     }
@@ -240,6 +262,31 @@ mod imp {
             }
             CloseHandle(snap);
             result
+        }
+    }
+
+    /// Is this process running with an elevated (administrator) token?
+    fn is_elevated() -> bool {
+        use windows_sys::Win32::Security::{
+            GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+        };
+        use windows_sys::Win32::System::Threading::OpenProcessToken;
+        unsafe {
+            let mut token = std::ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+                return false;
+            }
+            let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+            let mut len = 0u32;
+            let ok = GetTokenInformation(
+                token,
+                TokenElevation,
+                &mut elevation as *mut TOKEN_ELEVATION as *mut c_void,
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut len,
+            );
+            CloseHandle(token);
+            ok != 0 && elevation.TokenIsElevated != 0
         }
     }
 
@@ -257,6 +304,7 @@ mod imp {
             set_dacl(
                 GetCurrentProcess(),
                 "D:P(A;;0x00101401;;;OW)(A;;0x001FFFFF;;;SY)",
+                "process",
             )?;
             let mut token = std::ptr::null_mut();
             if new_objects {
@@ -287,7 +335,7 @@ mod imp {
             // exists now; threads made later get the token's default above.
             // Others keep only the rights to wait on them and read basic
             // information: never to suspend them or read or set their registers.
-            set_dacl(GetCurrentThread(), THREAD_SDDL)?;
+            set_dacl(GetCurrentThread(), THREAD_SDDL, "main thread")?;
             lock_all_threads()?;
             // Refuse global window hooks, AppInit DLLs, IMEs and Winsock LSPs:
             // the ways a same-user program could load code into a GUI process.
@@ -844,9 +892,47 @@ mod imp {
         Ok(())
     }
 
+    /// Give up SeDebugPrivilege for good. With it, an administrator can open
+    /// any process however it is locked; smk never needs it, and without it
+    /// the lock check below sees the safe the way any other program does.
+    fn drop_debug_privilege() {
+        use windows_sys::Win32::Security::{
+            AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW,
+            SE_PRIVILEGE_REMOVED, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+        };
+        use windows_sys::Win32::System::Threading::OpenProcessToken;
+        unsafe {
+            let mut token = std::ptr::null_mut();
+            if OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+                &mut token,
+            ) == 0
+            {
+                return;
+            }
+            let name: Vec<u16> = "SeDebugPrivilege\0".encode_utf16().collect();
+            let mut tp = TOKEN_PRIVILEGES {
+                PrivilegeCount: 1,
+                Privileges: [LUID_AND_ATTRIBUTES {
+                    Luid: std::mem::zeroed(),
+                    Attributes: SE_PRIVILEGE_REMOVED,
+                }],
+            };
+            // Not having the privilege at all (ordinary users) is fine.
+            if LookupPrivilegeValueW(std::ptr::null(), name.as_ptr(), &mut tp.Privileges[0].Luid)
+                != 0
+            {
+                AdjustTokenPrivileges(token, 0, &tp, 0, std::ptr::null_mut(), std::ptr::null_mut());
+            }
+            CloseHandle(token);
+        }
+    }
+
     /// The program listening on smk's port must be this same smk binary, and it
     /// must be locked. Anything else could be an impostor waiting for a key.
     pub fn listener_is_genuine(port: u16) -> Result<()> {
+        drop_debug_privilege();
         let pid = listener_pid(port).ok_or("the safe is not running. Start it: smk start")?;
         unsafe {
             let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
@@ -877,8 +963,13 @@ mod imp {
             let readable = OpenProcess(PROCESS_VM_READ, 0, pid);
             if !readable.is_null() {
                 CloseHandle(readable);
+                let admin = if is_elevated() {
+                    " (smk is running as administrator)"
+                } else {
+                    ""
+                };
                 return Err(format!(
-                    "the program on port {port} is not locked. Not sending it anything."
+                    "the program on port {port} is not locked{admin}. Not sending it anything."
                 ));
             }
         }
@@ -989,8 +1080,8 @@ mod imp {
         Ok(())
     }
 
+    #[cfg(target_os = "macos")]
     pub fn exclude_from_capture(_ns_view: isize) {
-        #[cfg(target_os = "macos")]
         unsafe {
             use std::ffi::{c_char, c_void};
             #[link(name = "objc")]

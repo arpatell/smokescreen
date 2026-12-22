@@ -26,7 +26,7 @@ Smokescreen (`smk`) lets the user's programs and agents (you) use API keys by **
 When the user wants to use a service and hasn't added its key, set the key up with its site and let them add the value:
 
 1. Find the API's host in the service's official docs (for example `mainnet.helius-rpc.com`, `api.openai.com`). Use the host programs actually call, not the docs or dashboard site.
-2. Run `smk NAME "host"`, for example `smk HELIUS_API_KEY "mainnet.helius-rpc.com"`. Use the name the service's docs or SDK expect. Running it again changes the site, as long as no value has been added yet.
+2. Run `smk NAME "host"`, for example `smk HELIUS_API_KEY "mainnet.helius-rpc.com"`. A key used on several hosts takes them all: `smk HELIUS_API_KEY "mainnet.helius-rpc.com" "devnet.helius-rpc.com"`. Use the name the service's docs or SDK expect. Running it again changes the sites, as long as no value has been added yet.
 3. Tell the user to paste the key in their own terminal: `smk NAME "their-key"`. It shows them the site and asks y/N before saving. Never ask them to paste it to you.
 4. `smk list` shows `NO VALUE` until they have. Once it has a value, you can't change its site; only the user can, in the window (`smk sites NAME`).
 

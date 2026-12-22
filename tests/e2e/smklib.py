@@ -256,7 +256,11 @@ def screenshot(hwnd, path, screen=False):
                 break
             time.sleep(0.1)
         time.sleep(0.3)   # let a pending redraw land
+        if not FRAMES[hwnd].exists():
+            raise RuntimeError(f'the window drew no frame in 5 s ({FRAMES[hwnd]}): did the safe start?')
         img = read_frame(FRAMES[hwnd])
+    else:
+        raise RuntimeError('no Smokescreen window was found to capture: did the safe start?')
     img.save(path)
     return img
 
@@ -293,3 +297,42 @@ def cert_popup_xy(hwnd):
     btn_x = mx + mw - 28 - 16 - 100
     row = lambda i: (btn_x + 50, my + 76 + 34 + 54 * i + 27)
     return renew_all, row
+
+
+def drop_privileges():
+    """Remove every privilege of this process except SeChangeNotifyPrivilege
+    (which every program has), and so of the programs it starts. On an
+    elevated account, such as GitHub's Windows runner, SeDebugPrivilege and
+    the like open any process however it is locked; an ordinary program, the
+    attacker these suites play, has none of them."""
+    advapi = ctypes.WinDLL('advapi32', use_last_error=True)
+    k = ctypes.WinDLL('kernel32', use_last_error=True)
+    k.GetCurrentProcess.restype = W.HANDLE
+    advapi.OpenProcessToken.argtypes = [W.HANDLE, W.DWORD, ctypes.POINTER(W.HANDLE)]
+    tok = W.HANDLE()
+    if not advapi.OpenProcessToken(k.GetCurrentProcess(), 0x0020 | 0x0008, ctypes.byref(tok)):
+        raise OSError(ctypes.get_last_error(), 'OpenProcessToken')
+
+    class LA(ctypes.Structure):
+        _fields_ = [('low', W.DWORD), ('high', W.LONG), ('attrs', W.DWORD)]
+    size = W.DWORD()
+    advapi.GetTokenInformation(tok, 3, None, 0, ctypes.byref(size))  # TokenPrivileges
+    buf = ctypes.create_string_buffer(size.value)
+    if not advapi.GetTokenInformation(tok, 3, buf, size, ctypes.byref(size)):
+        raise OSError(ctypes.get_last_error(), 'GetTokenInformation')
+    count = ctypes.c_uint32.from_buffer(buf).value
+    privs = (LA * count).from_buffer(buf, 4)
+    keep = LA()
+    advapi.LookupPrivilegeValueW(None, 'SeChangeNotifyPrivilege', ctypes.byref(keep))
+    gone = [p for p in privs if (p.low, p.high) != (keep.low, keep.high)]
+    if gone:
+        class TP(ctypes.Structure):
+            _fields_ = [('count', W.DWORD), ('privs', LA * len(gone))]
+        tp = TP(len(gone))
+        for i, p in enumerate(gone):
+            tp.privs[i] = LA(p.low, p.high, 0x4)  # SE_PRIVILEGE_REMOVED
+        advapi.AdjustTokenPrivileges(tok, False, ctypes.byref(tp), 0, None, None)
+        if ctypes.get_last_error() not in (0, 1300):  # 1300: not all assigned
+            raise OSError(ctypes.get_last_error(), 'AdjustTokenPrivileges')
+    k.CloseHandle(tok)
+    return len(gone)

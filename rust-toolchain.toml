@@ -1,0 +1,6 @@
+# CI, releases and local builds use this exact Rust, so a new release
+# (and its new lints) never changes a build by surprise. Bump on purpose.
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]
+profile = "minimal"
