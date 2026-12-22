@@ -259,10 +259,16 @@ fn add(name: &str, rest: &[String]) -> Result<()> {
     } else {
         None
     };
-    // One argument that is a site, not a value: set the key up without one.
-    if rest.is_empty() && vault::looks_like_site(first) {
+    // Only sites, no value (one or several, as separate arguments or with
+    // commas between them): set the key up without one.
+    let parts: Vec<&str> = std::iter::once(first)
+        .chain(rest)
+        .flat_map(|a| a.split([',', ' ']))
+        .filter(|p| !p.trim().is_empty())
+        .collect();
+    if first != "-" && !parts.is_empty() && parts.iter().all(|p| vault::looks_like_site(p)) {
         need_vault()?;
-        let (code, v) = send_values("/smk/declare", &json!({ "name": name, "hosts": [first] }))?;
+        let (code, v) = send_values("/smk/declare", &json!({ "name": name, "hosts": parts }))?;
         if code != 201 {
             return Err(v["error"]
                 .as_str()

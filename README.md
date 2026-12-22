@@ -86,9 +86,9 @@ Run the same line again to update; your vault is kept. Options, as environment v
 
 | Command | What it does |
 |---|---|
-| `smk NAME "value" "site"` | Add a key, sent only to that site. Well-known names (OpenAI, Anthropic, Gemini, GitHub, Stripe and about 20 more) need no site. |
+| `smk NAME "value" "site"` | Add a key, sent only to that site. More sites: `"site1" "site2"` or `"site1,site2"`; `*.example.com` covers its subdomains. Well-known names (OpenAI, Anthropic, Gemini, GitHub, Stripe and about 20 more) need no site. |
 | `smk NAME - "site" < file` | The same, with the value read from stdin. |
-| `smk NAME "site"` | Set up a key's site now, its value later. Agents can do this. Until it has a value, running it again changes the site. |
+| `smk NAME "site"` | Set up a key's site (or sites) now, its value later. Agents can do this. Until it has a value, running it again changes the sites. |
 | `smk NAME "value"` | Add the value of a key set up that way. Shows its site and asks y/N first. |
 | `smk list [--json]` | Names, sites and dates. Never values. |
 | `smk import FILE...` | Add every key from dotenv files. |

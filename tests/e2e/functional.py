@@ -309,6 +309,28 @@ check('...and nothing was written', 'SWAPPED_KEY' not in vp.read_text())
 v['recipient'] = real
 vp.write_text(json.dumps(v))
 
+# ---- 10. several sites per key (last: these keys would shift the window's
+# rows and bind postman-echo.com for the checks above) -------------------
+for label, args in [('separate arguments', ('httpbin.org', 'postman-echo.com')),
+                    ('commas', ('httpbin.org,postman-echo.com',)),
+                    ('commas and spaces', ('postman-echo.com, httpbin.org',))]:
+    code, out, err = s.run('MULTI_KEY', *args)
+    lst = {k['name']: k for k in json.loads(s.run('list', '--json')[1])}
+    check(f'site-only: several sites ({label}) set up the key with no value',
+          code == 0 and lst.get('MULTI_KEY', {}).get('pending') is True
+          and lst['MULTI_KEY']['sites'] == ['httpbin.org', 'postman-echo.com'], (out + err, lst.get('MULTI_KEY')))
+code, out, err = s.run('MISTRAL_API_KEY', 'api.mistral.ai,codestral.mistral.ai')
+lst = {k['name']: k for k in json.loads(s.run('list', '--json')[1])}
+check('site-only: a well-known name given only sites is not given them as its value',
+      code == 0 and lst.get('MISTRAL_API_KEY', {}).get('pending') is True, (out + err, lst.get('MISTRAL_API_KEY')))
+VALUES['MULTI2_KEY'] = 'multi-dummy-value-7'
+code, out, err = s.run('MULTI2_KEY', VALUES['MULTI2_KEY'], 'httpbin.org', 'postman-echo.com')
+lst = {k['name']: k for k in json.loads(s.run('list', '--json')[1])}
+check('a value with several sites keeps them all', code == 0 and lst.get('MULTI2_KEY', {}).get('sites') == ['httpbin.org', 'postman-echo.com'], (out + err, lst.get('MULTI2_KEY')))
+for host in ('httpbin.org', 'postman-echo.com'):
+    r = client('echo', host, 'MULTI2_KEY')
+    check(f'...and the key reaches each of them ({host}, echo masked)', r.get('auth') == 'Bearer ' + '*' * len(VALUES['MULTI2_KEY']), r)
+
 s.kill()
 ok = summary()
 sys.exit(0 if ok else 1)
