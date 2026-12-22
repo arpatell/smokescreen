@@ -1,0 +1,72 @@
+name: Keep caches alive
+on:
+  # GitHub removes a cache not accessed in over 7 days, and scheduled runs
+  # can be delayed or dropped under load: every other day leaves room for
+  # missed runs. Restoring a cache counts as accessing it. Schedules run on
+  # main only, so this touches main's caches, the ones pull requests read.
+  schedule:
+    - cron: "23 5 */2 * *"
+  workflow_dispatch:
+
+# Actions are pinned to commits: a moved tag can't change what runs here.
+permissions:
+  contents: read
+
+# Each key and path list must match the workflow that saves the cache
+# (ci.yml, e2e.yml), or this restores nothing.
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Restore the test build cache
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: test-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: echo "::warning title=No test cache on main (${{ runner.os }})::Nothing to keep alive. The next CI run on main builds and saves it."
+
+  e2e:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Restore the e2e build cache
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+            !target/e2e-out
+            tests/e2e/hookdll/target
+          key: e2e-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'tests/e2e/hookdll/Cargo.lock') }}
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: echo "::warning title=No e2e cache on main::Nothing to keep alive. The next end-to-end run on main builds and saves it."
+
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Restore cargo-audit
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cargo-audit
+          key: cargo-audit-0.23.0-${{ runner.os }}
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: echo "::warning title=No cargo-audit cache on main::Nothing to keep alive. The next CI run on main installs and saves it."
