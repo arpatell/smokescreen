@@ -1,0 +1,832 @@
+mod dotenv;
+mod platform;
+mod proxy;
+mod safe;
+mod vault;
+mod window;
+
+use serde_json::{Value, json};
+use std::io::{IsTerminal, Read, Write};
+use std::net::TcpStream;
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+use vault::{Result, Vault};
+
+fn main() -> ExitCode {
+    // Values pass through this process (a typed or piped value on its way to
+    // the safe), so lock it the same way: no other program may read it.
+    if let Err(e) = platform::lock_cli() {
+        eprintln!("smk: {e}");
+        return ExitCode::FAILURE;
+    }
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match dispatch(args) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("smk: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+const NO_VALUES: &str = "smk never prints values in the terminal. To see one, approve it in the Smokescreen window: smk reveal NAME";
+
+fn dispatch(args: Vec<String>) -> Result<ExitCode> {
+    let Some(first) = args.first().map(String::as_str) else {
+        print!("{}", help());
+        return Ok(ExitCode::SUCCESS);
+    };
+    let rest = &args[1..];
+    match first {
+        "help" | "-h" | "--help" => print!("{}", help()),
+        "version" | "-V" | "--version" => println!("smk {}", safe::VERSION),
+        "list" | "ls" => list(rest)?,
+        "import" => import(rest)?,
+        "reveal" | "rotate" | "sites" | "rm" | "delete" => open_action(first, rest)?,
+        "ui" | "open" => {
+            no_args(rest)?;
+            open_window("", "")?;
+            println!("Opened the Smokescreen window.");
+        }
+        "status" => status()?,
+        "unlock" | "passwd" | "passphrase" | "init" | "setup" => {
+            no_args(rest)?;
+            open_window("", "")?;
+            println!(
+                "Your passphrase is only ever typed into the Smokescreen window, which just opened."
+            );
+        }
+        "start" => {
+            no_args(rest)?;
+            let st = ensure_running()?;
+            println!("The safe is running (pid {}).", st["pid"]);
+        }
+        "stop" => {
+            no_args(rest)?;
+            stop()?;
+        }
+        "uninstall" => uninstall(rest)?,
+        // Internal, run by the install scripts and the startup entries.
+        "__setup" => setup(rest)?,
+        "__safe" => {
+            safe::run()?;
+        }
+        // Internal: what the login entry and the startup task run, under a
+        // hidden console. Starts the safe with no console at all, then exits.
+        "__launch" => {
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            if running().is_none() {
+                platform::spawn_detached(&exe, false)?;
+            }
+        }
+        "get" | "show" | "cat" | "print" | "value" | "export" | "env" | "run" => {
+            return Err(NO_VALUES.into());
+        }
+        name if vault::valid_name(name) => add(name, rest)?,
+        other => return Err(format!("unknown command `{other}`. See: smk help")),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn help() -> String {
+    format!(
+        "smk {} - secrets your AI agents can name but never read
+
+  smk NAME \"value\" \"site\"      add a key, sent only to that site
+                              (known names like OPENAI_API_KEY need no site)
+  smk NAME \"site\"              set up a key's site now, its value later
+                              (an agent can do this part for you)
+  smk NAME \"value\"             fill in the value of a key set up that way
+                              (shows its site and asks y/N first)
+  smk NAME - [\"site\"] < file   the same, value read from stdin
+  smk list [--json]           names and sites, never values
+  smk import FILE... [NAME=site...]
+                              add every key from dotenv files; NAME=site
+                              for names smk doesn't know
+  smk import --find [DIR]     find dotenv files under DIR and add their keys
+      --dry-run               show what would be added
+      --clear                 then replace each value in the file with smk:NAME
+
+  These open the Smokescreen window and need your passphrase there:
+  smk reveal NAME             show a value
+  smk rotate NAME             replace a value
+  smk sites NAME              change where a key may be sent
+  smk rm NAME                 delete a key
+  smk ui                      open the window
+
+  smk status | start | stop   the safe (the background process holding keys)
+  smk uninstall               remove smk's startup entry and global settings
+
+Programs see NAME=smk:NAME. When one sends that placeholder over HTTPS to
+the key's site, the safe swaps in the real key on the way out.
+",
+        safe::VERSION
+    )
+}
+
+fn no_args(rest: &[String]) -> Result<()> {
+    match rest.first() {
+        None => Ok(()),
+        Some(a) => Err(format!("unexpected `{a}`")),
+    }
+}
+
+// ---------- talking to the safe ----------
+
+fn call(method: &str, path: &str, body: Option<&Value>) -> Result<(u16, Value)> {
+    let port = platform::port();
+    let mut s = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(2))
+        .map_err(|_| "the safe is not running".to_string())?;
+    s.set_read_timeout(Some(Duration::from_secs(60))).ok();
+    let text = body.map(Value::to_string).unwrap_or_default();
+    write!(
+        s,
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Smk: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+        text.len()
+    )
+    .map_err(|e| e.to_string())?;
+    let mut raw = Vec::new();
+    s.read_to_end(&mut raw).map_err(|e| e.to_string())?;
+    let raw = String::from_utf8_lossy(&raw);
+    let (head, body) = raw
+        .split_once("\r\n\r\n")
+        .ok_or("bad reply from the safe")?;
+    let code = head
+        .split(' ')
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0);
+    let value = serde_json::from_str(body).unwrap_or(Value::Null);
+    Ok((code, value))
+}
+
+fn running() -> Option<Value> {
+    match call("GET", "/smk/status", None) {
+        Ok((200, v)) if v["smokescreen"].is_string() => Some(v),
+        _ => None,
+    }
+}
+
+fn ensure_running() -> Result<Value> {
+    if let Some(v) = running() {
+        return Ok(v);
+    }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    platform::spawn_detached(&exe, platform::touch_global())?;
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(100));
+        if let Some(v) = running() {
+            return Ok(v);
+        }
+    }
+    Err("the safe did not start. Run `smk __safe` to see why.".into())
+}
+
+/// Values only go to a safe that is this same smk binary and locked.
+fn send_values(path: &str, body: &Value) -> Result<(u16, Value)> {
+    platform::listener_is_genuine(platform::port())?;
+    call("POST", path, Some(body))
+}
+
+fn open_window(action: &str, name: &str) -> Result<()> {
+    ensure_running()?;
+    let (code, v) = call(
+        "POST",
+        "/smk/open",
+        Some(&json!({ "action": action, "name": name })),
+    )?;
+    if code != 200 {
+        return Err(v["error"]
+            .as_str()
+            .unwrap_or("could not open the window")
+            .to_string());
+    }
+    Ok(())
+}
+
+/// Before adding anything there must be a vault. Creating one needs a
+/// passphrase, which is only ever typed into the Smokescreen window.
+fn need_vault() -> Result<()> {
+    ensure_running()?;
+    if Vault::exists() {
+        return Ok(());
+    }
+    open_window("", "")?;
+    Err("no vault yet. Set your passphrase in the Smokescreen window that just opened, then run this again.".into())
+}
+
+// ---------- commands ----------
+
+fn interactive() -> bool {
+    std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
+}
+
+/// Everything piped in on stdin, without its final line break.
+fn read_value() -> Result<String> {
+    let mut buf = String::new();
+    std::io::stdin()
+        .read_to_string(&mut buf)
+        .map_err(|e| format!("cannot read stdin: {e}"))?;
+    if let Some(s) = buf.strip_suffix('\n') {
+        return Ok(s.strip_suffix('\r').unwrap_or(s).to_string());
+    }
+    Ok(buf)
+}
+
+/// `smk NAME "value" ["site"...]`, `smk NAME "site"` (set up a key's site
+/// now, its value later) and `smk NAME "value"` (fill in that value, or a
+/// well-known name whose site smk knows).
+fn add(name: &str, rest: &[String]) -> Result<()> {
+    if vault::reserved(name) {
+        return Err(format!(
+            "{name} is a system or smk setting, so smk won't take it over"
+        ));
+    }
+    let usage = || {
+        format!(
+            "usage: smk {name} \"value\" \"site\"   (or the site now and the value later: smk {name} \"site\", then smk {name} \"value\")"
+        )
+    };
+    let Some((first, rest)) = rest.split_first() else {
+        return Err(usage());
+    };
+    if let Some(bad) = rest.iter().chain([first]).find(|a| a.starts_with("--")) {
+        return Err(format!("unknown option `{bad}`. {}", usage()));
+    }
+    let existing = if Vault::exists() {
+        Vault::load()?.secrets.get(name).cloned()
+    } else {
+        None
+    };
+    // One argument that is a site, not a value: set the key up without one.
+    if rest.is_empty() && vault::looks_like_site(first) {
+        need_vault()?;
+        let (code, v) = send_values("/smk/declare", &json!({ "name": name, "hosts": [first] }))?;
+        if code != 201 {
+            return Err(v["error"]
+                .as_str()
+                .unwrap_or("the safe refused")
+                .to_string());
+        }
+        println!(
+            "{name} will only be sent to {}. Add its value: smk {name} \"<the key>\"",
+            sites_of(&v)
+        );
+        return Ok(());
+    }
+    let mut sites = vault::normalize_hosts(rest)?;
+    match &existing {
+        Some(e) if !e.pending => {
+            return Err(format!(
+                "{name} is already in the vault. Replacing it needs your approval: smk rotate {name}"
+            ));
+        }
+        // Waiting for its value, with the sites it was set up with (maybe by
+        // an agent): show them and ask before the key goes there. The sites
+        // you confirm are sent with the value, so a change in between can't
+        // slip in.
+        Some(e) => {
+            if sites.is_empty() {
+                sites = e.hosts.clone();
+                if first != "-" && std::io::stdin().is_terminal() && !confirm(name, &sites)? {
+                    if scrub_history(first) > 0 {
+                        println!("Removed the line with its value from your shell history.");
+                    }
+                    return Err(format!(
+                        "nothing saved. To send {name} somewhere else: smk {name} \"value\" \"site\""
+                    ));
+                }
+            }
+        }
+        None => {
+            if sites.is_empty() {
+                sites = vault::default_hosts(name);
+            }
+            if sites.is_empty() {
+                return Err(format!(
+                    "{name} needs a site, where the key may be sent: smk {name} \"value\" \"api.example.com\" (or set the site first: smk {name} \"api.example.com\")"
+                ));
+            }
+        }
+    }
+    let value = if first == "-" {
+        read_value()?
+    } else {
+        first.clone()
+    };
+    need_vault()?;
+    if value.is_empty() {
+        return Err("the value is empty".into());
+    }
+    if value == vault::placeholder(name) {
+        return Err(format!(
+            "that is the placeholder, not the real value of {name}"
+        ));
+    }
+    let (code, v) = send_values(
+        "/smk/add",
+        &json!({ "name": name, "value": value, "hosts": sites }),
+    )?;
+    if code != 201 {
+        return Err(v["error"]
+            .as_str()
+            .unwrap_or("the safe refused")
+            .to_string());
+    }
+    println!("Added {name} (sent only to {})", sites_of(&v));
+    if first != "-" && scrub_history(&value) > 0 {
+        println!("Removed the line with its value from your shell history.");
+    }
+    Ok(())
+}
+
+/// Ask in the terminal whether the key may go to these sites.
+fn confirm(name: &str, sites: &[String]) -> Result<bool> {
+    eprint!("Send {name} only to {}? [y/N] ", sites.join(", "));
+    let _ = std::io::stderr().flush();
+    let mut answer = String::new();
+    std::io::stdin()
+        .read_line(&mut answer)
+        .map_err(|e| format!("cannot read your answer: {e}"))?;
+    Ok(matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
+}
+
+fn sites_of(v: &Value) -> String {
+    v["sites"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default()
+}
+
+/// A value typed as an argument lands in the shell's history file, where any
+/// program could read it. Remove every line holding it from the history files
+/// of PowerShell (PSReadLine), bash, zsh and fish. Returns how many files changed.
+fn scrub_history(value: &str) -> usize {
+    let home = std::path::PathBuf::from(
+        std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).unwrap_or_default(),
+    );
+    let mut dirs = vec![home.join(".local/share/powershell/PSReadLine")];
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        dirs.push(
+            std::path::PathBuf::from(appdata).join("Microsoft/Windows/PowerShell/PSReadLine"),
+        );
+    }
+    let mut files: Vec<std::path::PathBuf> = dirs
+        .iter()
+        .filter_map(|d| std::fs::read_dir(d).ok())
+        .flat_map(|e| e.flatten().map(|e| e.path()))
+        .filter(|p| p.to_string_lossy().ends_with("_history.txt"))
+        .collect();
+    files.extend(
+        [
+            ".bash_history",
+            ".zsh_history",
+            ".local/share/fish/fish_history",
+        ]
+        .iter()
+        .map(|f| home.join(f)),
+    );
+    let mut changed = 0;
+    for f in files {
+        let Ok(bytes) = std::fs::read(&f) else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        if !text.contains(value) {
+            continue;
+        }
+        let kept: String = text
+            .split_inclusive('\n')
+            .filter(|l| !l.contains(value))
+            .collect();
+        if vault::write_atomic(&f, kept.as_bytes()).is_ok() {
+            changed += 1;
+        }
+    }
+    changed
+}
+
+fn list(rest: &[String]) -> Result<()> {
+    let json_out = match rest {
+        [] => false,
+        [f] if f == "--json" => true,
+        [a, ..] => return Err(format!("unexpected `{a}`")),
+    };
+    let keys: Vec<Value> = match running().and_then(|_| call("GET", "/smk/list", None).ok()) {
+        Some((200, v)) => v["keys"].as_array().cloned().unwrap_or_default(),
+        _ if !Vault::exists() => Vec::new(),
+        _ => Vault::load()?
+            .secrets
+            .iter()
+            .map(|(n, e)| json!({ "name": n, "sites": e.hosts, "updated": vault::date(e.updated), "pending": e.pending, "tampered": false }))
+            .collect(),
+    };
+    if json_out {
+        println!("{}", Value::Array(keys));
+        return Ok(());
+    }
+    if keys.is_empty() {
+        println!("No keys yet. Add one: smk NAME \"value\" \"site\"");
+        return Ok(());
+    }
+    let width = keys
+        .iter()
+        .filter_map(|k| k["name"].as_str())
+        .map(str::len)
+        .max()
+        .unwrap_or(4)
+        .max(4);
+    println!("{:width$}  {:10}  SITES", "NAME", "UPDATED");
+    for k in &keys {
+        let sites: Vec<&str> = k["sites"]
+            .as_array()
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let waiting = k["pending"].as_bool() == Some(true);
+        let sites = if k["tampered"].as_bool() == Some(true) {
+            "CHANGED OUTSIDE SMK - not used".to_string()
+        } else if sites.is_empty() {
+            "(no site - never sent; set one: smk sites NAME)".to_string()
+        } else {
+            sites.join(", ")
+        };
+        println!(
+            "{:width$}  {:10}  {sites}",
+            k["name"].as_str().unwrap_or(""),
+            if waiting {
+                "NO VALUE"
+            } else {
+                k["updated"].as_str().unwrap_or("")
+            }
+        );
+    }
+    Ok(())
+}
+
+fn import(args: &[String]) -> Result<()> {
+    // NAME=site gives the site for a name smk doesn't know (repeatable).
+    let mut given: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    let mut rest_args = Vec::new();
+    for a in args {
+        match a.split_once('=') {
+            Some((n, h)) if !a.starts_with("--") && vault::valid_name(n) => {
+                given.entry(n.to_string()).or_default().push(h.to_string());
+            }
+            _ => rest_args.push(a.clone()),
+        }
+    }
+    let args = rest_args.as_slice();
+    let site_of = |n: &str| -> Result<Vec<String>> {
+        match given.get(n) {
+            Some(h) => vault::normalize_hosts(h),
+            None => Ok(vault::default_hosts(n)),
+        }
+    };
+    let has = |f: &str| args.iter().any(|a| a == f);
+    let (dry_run, clear, find) = (has("--dry-run"), has("--clear"), has("--find"));
+    let pos: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
+    if let Some(bad) = args
+        .iter()
+        .find(|a| a.starts_with("--") && !["--dry-run", "--clear", "--find"].contains(&a.as_str()))
+    {
+        return Err(format!("unknown option `{bad}`"));
+    }
+    let files: Vec<std::path::PathBuf> = if find {
+        let dir = match pos.as_slice() {
+            [] => ".".to_string(),
+            [d] => d.to_string(),
+            _ => return Err("usage: smk import --find [DIR]".into()),
+        };
+        if !std::path::Path::new(&dir).is_dir() {
+            return Err(format!("{dir} is not a folder"));
+        }
+        dotenv::find(std::path::Path::new(&dir))
+    } else if pos.is_empty() {
+        return Err("usage: smk import FILE... or smk import --find [DIR]".into());
+    } else {
+        pos.iter().map(std::path::PathBuf::from).collect()
+    };
+    if files.is_empty() {
+        println!("No dotenv files found.");
+        return Ok(());
+    }
+
+    struct Source {
+        path: std::path::PathBuf,
+        text: String,
+        parsed: dotenv::Parsed,
+    }
+    let mut sources = Vec::new();
+    for path in &files {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let parsed = dotenv::parse(&text);
+        if !parsed.skipped.is_empty() {
+            let lines: Vec<String> = parsed.skipped.iter().map(usize::to_string).collect();
+            println!(
+                "{}: not KEY=value, skipped line {}",
+                path.display(),
+                lines.join(", ")
+            );
+        }
+        sources.push(Source {
+            path: path.clone(),
+            text,
+            parsed,
+        });
+    }
+
+    // One value per name: the last one in a file wins (as dotenv loaders do);
+    // across files, the first file wins and a different value is reported.
+    let existing: std::collections::BTreeSet<String> = if Vault::exists() {
+        Vault::load()?.secrets.keys().cloned().collect()
+    } else {
+        Default::default()
+    };
+    let mut chosen: std::collections::BTreeMap<String, (String, usize)> = Default::default();
+    let mut conflicts = Vec::new();
+    let mut skipped = Vec::new();
+    for (i, src) in sources.iter().enumerate() {
+        let mut last: std::collections::BTreeMap<&str, &str> = Default::default();
+        for item in &src.parsed.items {
+            last.insert(&item.name, &item.value);
+        }
+        for (name, value) in last {
+            if value.is_empty() || value == vault::placeholder(name) {
+                continue;
+            }
+            if vault::reserved(name) {
+                skipped.push(name.to_string());
+                continue;
+            }
+            match chosen.get(name) {
+                Some((v, _)) if v != value => {
+                    conflicts.push(format!("{name} ({})", src.path.display()))
+                }
+                Some(_) => {}
+                None => {
+                    chosen.insert(name.to_string(), (value.to_string(), i));
+                }
+            }
+        }
+    }
+    let mut nosite = Vec::new();
+    for n in chosen.keys() {
+        if !existing.contains(n) && site_of(n)?.is_empty() {
+            nosite.push(n.clone());
+        }
+    }
+    chosen.retain(|n, _| !nosite.contains(n));
+    let (old, new): (Vec<&String>, Vec<&String>) =
+        chosen.keys().partition(|n| existing.contains(*n));
+    let show = |label: &str, names: &[&String]| {
+        if !names.is_empty() {
+            let n: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+            println!("{label} ({}): {}", n.len(), n.join(", "));
+        }
+    };
+    if dry_run {
+        for f in &files {
+            println!("  {}", f.display());
+        }
+        show("Would add", &new);
+        show("Already in the vault, would leave", &old);
+        show(
+            "No known site, would skip (add NAME=site)",
+            &nosite.iter().collect::<Vec<_>>(),
+        );
+        return Ok(());
+    }
+    need_vault()?;
+    let mut items: Vec<Value> = Vec::new();
+    for (n, (v, _)) in chosen.iter().filter(|(n, _)| !existing.contains(*n)) {
+        items.push(json!({ "name": n, "value": v, "hosts": site_of(n)? }));
+    }
+    let (code, report) = send_values("/smk/import", &json!({ "items": items }))?;
+    if code != 200 {
+        return Err(report["error"]
+            .as_str()
+            .unwrap_or("the safe refused")
+            .to_string());
+    }
+    let names = |k: &str| -> Vec<String> {
+        report[k]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let added = names("added");
+    show("Added", &added.iter().collect::<Vec<_>>());
+    show("Already in the vault, left as is", &old);
+    show(
+        "No known site, not imported (add NAME=site)",
+        &nosite.iter().collect::<Vec<_>>(),
+    );
+    show(
+        "Different value in a later file, not imported",
+        &conflicts.iter().collect::<Vec<_>>(),
+    );
+    show(
+        "System settings, not imported",
+        &skipped.iter().collect::<Vec<_>>(),
+    );
+    if let Some(f) = report["failed"].as_array().filter(|f| !f.is_empty()) {
+        for x in f {
+            println!(
+                "Failed {}: {}",
+                x["name"].as_str().unwrap_or(""),
+                x["error"].as_str().unwrap_or("")
+            );
+        }
+    }
+    if clear {
+        for (i, src) in sources.iter().enumerate() {
+            let mine: Vec<&str> = chosen
+                .iter()
+                .filter(|(n, (_, from))| *from == i && added.contains(n))
+                .map(|(n, _)| n.as_str())
+                .collect();
+            if mine.is_empty() {
+                continue;
+            }
+            let cleared = dotenv::clear(&src.text, &src.parsed, &mine);
+            vault::write_atomic(&src.path, cleared.as_bytes())?;
+            println!(
+                "Replaced {} value(s) in {} with smk:NAME",
+                mine.len(),
+                src.path.display()
+            );
+        }
+    } else if !added.is_empty() {
+        println!(
+            "The values are still in the file(s). Run again with --clear to replace them with smk:NAME."
+        );
+    }
+    Ok(())
+}
+
+fn open_action(action: &str, rest: &[String]) -> Result<()> {
+    let action = if action == "rm" { "delete" } else { action };
+    let name = match rest {
+        [n] => n.as_str(),
+        _ => return Err(format!("usage: smk {action} NAME")),
+    };
+    if !vault::valid_name(name) {
+        return Err(vault::bad_name(name));
+    }
+    let known = Vault::exists() && Vault::load()?.secrets.contains_key(name);
+    if !known {
+        if action == "rotate" && interactive() {
+            eprint!("{name} is not in the vault. Add it? [y/N] ");
+            let mut line = String::new();
+            std::io::stdin()
+                .read_line(&mut line)
+                .map_err(|e| e.to_string())?;
+            if line.trim().eq_ignore_ascii_case("y") || line.trim().eq_ignore_ascii_case("yes") {
+                return add(name, &[]);
+            }
+            return Ok(());
+        }
+        return Err(format!("{name} is not in the vault. Add it: smk {name}"));
+    }
+    open_window(action, name)?;
+    println!("Opened the Smokescreen window: {action} {name} after your passphrase.");
+    Ok(())
+}
+
+fn status() -> Result<()> {
+    let n = if Vault::exists() {
+        Vault::load().map(|v| v.secrets.len()).unwrap_or(0)
+    } else {
+        0
+    };
+    println!(
+        "vault:  {} ({})",
+        vault::vault_path().display(),
+        if Vault::exists() {
+            format!("{n} keys")
+        } else {
+            "not created".into()
+        }
+    );
+    match running() {
+        Some(v) => println!(
+            "safe:   running, pid {}, {}",
+            v["pid"],
+            if v["unlocked"].as_bool() == Some(true) {
+                "ready (programs can use keys)"
+            } else {
+                "keys off until you type your passphrase in the Smokescreen window (after login or a pause)"
+            }
+        ),
+        None => println!("safe:   not running (smk start)"),
+    }
+    let n = std::fs::read_dir(platform::ca_dir())
+        .map(|d| d.flatten().count())
+        .unwrap_or(0);
+    let old = platform::trusted_smk_certs().len();
+    if n > 0 || old > 0 {
+        let mut line = format!("certificates: {n}, in smk's files (nothing to approve)");
+        if old > 0 {
+            line.push_str(&format!(
+                "; {old} old one(s) from an earlier smk in Windows - remove in smk ui > CERTIFICATES"
+            ));
+        }
+        println!("{line}");
+    }
+    let proxy = std::env::var("HTTPS_PROXY").unwrap_or_default();
+    let want = format!("http://127.0.0.1:{}", platform::port());
+    println!(
+        "this terminal: {}",
+        if proxy == want {
+            "uses smk"
+        } else {
+            "doesn't use smk yet (open a new terminal)"
+        }
+    );
+    Ok(())
+}
+
+fn stop() -> Result<()> {
+    if running().is_none() {
+        println!("The safe is not running.");
+        return Ok(());
+    }
+    let _ = call("POST", "/smk/stop", None);
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(5) {
+        if running().is_none() {
+            println!(
+                "Stopped the safe. Programs can't use keys until it starts again (smk start)."
+            );
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Err("the safe did not stop".into())
+}
+
+/// What the install scripts run after putting the binary in place: start at
+/// login, put smk on PATH, set the global variables, start the safe and open
+/// the window for the passphrase. Safe to run again.
+fn setup(rest: &[String]) -> Result<()> {
+    no_args(rest)?;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    if platform::touch_global() {
+        platform::autostart_install(&exe)?;
+        #[cfg(windows)]
+        if let Some(dir) = exe.parent()
+            && platform::path_add(dir)?
+        {
+            println!("Added {} to your PATH.", dir.display());
+        }
+    }
+    std::fs::create_dir_all(vault::home()).map_err(|e| e.to_string())?;
+    safe::sync_env();
+    // Certificates are trusted by the safe when you unlock, from its memory:
+    // never from the files here, which other programs could swap.
+    ensure_running()?;
+    if !Vault::exists() {
+        open_window("", "")?;
+        println!("Next: choose your passphrase in the Smokescreen window that just opened.");
+    }
+    println!("The safe starts when you log in. Open a new terminal so programs use smk.");
+    Ok(())
+}
+
+fn uninstall(rest: &[String]) -> Result<()> {
+    no_args(rest)?;
+    if platform::touch_global() {
+        platform::autostart_remove()?;
+        platform::untrust_ca();
+        #[cfg(windows)]
+        if let Some(dir) = std::env::current_exe()
+            .ok()
+            .and_then(|e| e.parent().map(|d| d.to_path_buf()))
+        {
+            platform::path_remove(&dir)?;
+        }
+    }
+    safe::restore_env()?;
+    if running().is_some() {
+        stop()?;
+    }
+    println!(
+        "Uninstalled: the safe no longer starts at login and the global variables are back as they were.\nYour vault is still at {} (delete that folder to remove it).",
+        vault::home().display()
+    );
+    Ok(())
+}

@@ -1,0 +1,14 @@
+[package]
+name = "hookdll"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Its own workspace: not part of smk.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[profile.release]
+panic = "abort"

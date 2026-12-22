@@ -1,0 +1,17 @@
+# Build output (smk's and the test hook DLL's)
+target/
+
+# Python
+__pycache__/
+*.pyc
+
+# Local design-tool working files, kept out of the repository
+/.impeccable/
+/PRODUCT.md
+/DESIGN.md
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

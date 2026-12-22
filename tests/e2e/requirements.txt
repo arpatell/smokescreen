@@ -1,0 +1,6 @@
+# Python packages for the end-to-end suites (Windows). Also needed: Tesseract
+# OCR (reads the window's text), Node 24+ and curl.
+requests
+httpx
+pillow
+pywinpty

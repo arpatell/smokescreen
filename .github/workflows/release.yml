@@ -1,0 +1,75 @@
+name: Release
+on:
+  push:
+    tags: ["v*"]
+
+# Actions are pinned to commits: a moved tag can't change what builds smk.
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-latest, target: aarch64-apple-darwin, asset: smk-macos-aarch64 }
+          - { os: macos-latest, target: x86_64-apple-darwin, asset: smk-macos-x86_64 }
+          # glibc builds on the oldest supported Ubuntu: the window loads the
+          # system's X11/Wayland libraries at run time, which a static musl build can't.
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, asset: smk-linux-x86_64 }
+          - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, asset: smk-linux-aarch64 }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, asset: smk-windows-x86_64.exe }
+          - { os: windows-11-arm, target: aarch64-pc-windows-msvc, asset: smk-windows-aarch64.exe }
+    runs-on: ${{ matrix.os }}
+    # Until macOS and Linux are supported, a release ships whatever built.
+    continue-on-error: ${{ !startsWith(matrix.os, 'windows') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup target add ${{ matrix.target }}
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Stage binary
+        shell: bash
+        run: |
+          mkdir dist
+          src=target/${{ matrix.target }}/release/smk
+          [ -f "$src.exe" ] && src="$src.exe"
+          cp "$src" "dist/${{ matrix.asset }}"
+      - name: Hardened runtime (macOS)
+        if: runner.os == 'macOS'
+        # Without the hardened runtime, other programs running as the user can
+        # attach to the safe with the debugger APIs. Ad-hoc signature; a
+        # Developer ID signature and notarization can replace it later.
+        run: codesign --force --options runtime --sign - "dist/${{ matrix.asset }}" && codesign -dv "dist/${{ matrix.asset }}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      # Signed build provenance (Sigstore): proves each file was built here,
+      # by this workflow, from this commit. The installers check it.
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum smk-* > SHA256SUMS && cat SHA256SUMS
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/smk-*
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes

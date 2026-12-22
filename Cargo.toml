@@ -1,0 +1,68 @@
+[package]
+name = "smokescreen"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Secrets your AI agents can name but never read."
+license = "MIT"
+repository = "https://github.com/arpatell/smokescreen"
+readme = "README.md"
+keywords = ["secrets", "env", "dotenv", "agents", "proxy"]
+categories = ["command-line-utilities", "cryptography"]
+
+[[bin]]
+name = "smk"
+path = "src/main.rs"
+
+[features]
+# Only for the end-to-end tests: accepts synthetic input in the window and a
+# low passphrase work factor. Never used for releases.
+e2e = []
+
+[dependencies]
+age = "0.13"
+arboard = { version = "3", default-features = false }
+base64 = "0.23.1"
+fontdue = "0.9"
+getrandom = "0.4.4"
+aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+softbuffer = "0.4"
+webpki-root-certs = "1"
+winit = "0.30"
+psl = "2.1.281"
+zeroize = "1.9.2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_Security_Cryptography",
+  "Win32_System_Threading",
+  "Win32_System_Diagnostics_Debug",
+  "Win32_System_ErrorReporting",
+  "Win32_System_Kernel",
+    "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_Registry",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_UI_Input",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_Graphics_Gdi",
+  "Win32_System_Console",
+  "Win32_NetworkManagement_IpHelper",
+  "Win32_Networking_WinSock",
+] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
