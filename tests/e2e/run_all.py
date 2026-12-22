@@ -6,7 +6,8 @@
     python tests/e2e/run_all.py --serial   # one suite at a time, output live
 
 The suites run at the same time (each has its own port, folder and
-off-screen window); each one's output is printed when it finishes.
+off-screen window); their lines are printed as they come, tagged with the
+suite's name. A suite still running after 15 minutes is stopped and fails.
 Exit code 0 only if every suite passed.
 """
 import os, subprocess, sys, threading, time
@@ -16,6 +17,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 SUITES = ['functional', 'certificates', 'cert_popup', 'confirm', 'security']
+SUITE_TIMEOUT = int(os.environ.get('SMK_SUITE_TIMEOUT') or 15 * 60)  # seconds; the slowest suite takes under 3 minutes
 
 
 def build():
@@ -24,17 +26,31 @@ def build():
         ['cargo', 'build', '--release', '--locked', '--features', 'e2e', '--target-dir', 'target/e2e'],
         ['cargo', 'build', '--release', '--manifest-path', 'tests/e2e/hookdll/Cargo.toml'],
     ]
-    # The two smk builds use separate target folders: build them at once.
-    # Each one's output is printed when it finishes.
-    procs = [(cmd, subprocess.Popen(cmd, cwd=REPO, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                    text=True, encoding='utf-8', errors='replace')) for cmd in steps]
-    outs = [(cmd, p.communicate()[0], p.returncode) for cmd, p in procs]
+    # The builds run at once (the two smk builds use separate target folders).
+    # Each writes to its own file, never a pipe: one build can wait for
+    # another's lock on Cargo's download cache, and a build stuck on a full
+    # pipe nobody is reading would then hold up both for good.
+    logs = REPO / 'target' / 'e2e-out' / 'build'
+    logs.mkdir(parents=True, exist_ok=True)
+    done = REPO / 'target' / 'e2e-out' / 'build-ok'   # CI saves its build cache only if this exists
+    done.unlink(missing_ok=True)
+
+    def start(i, cmd):
+        f = open(logs / f'build-{i}.log', 'w', encoding='utf-8', errors='replace')
+        return subprocess.Popen(cmd, cwd=REPO, stdout=f, stderr=subprocess.STDOUT), f
+
+    procs = [(i, cmd, *start(i, cmd)) for i, cmd in enumerate(steps)]
+    outs = []
+    for i, cmd, p, f in procs:
+        code = p.wait()
+        f.close()
+        outs.append((i, cmd, code))
     failed = False
-    for cmd, out, code in outs:
+    for i, cmd, code in outs:
+        out = (logs / f'build-{i}.log').read_text(encoding='utf-8', errors='replace')
         print('$', ' '.join(cmd), flush=True)
         print(out, flush=True)
         if code != 0:
-            # Builds side by side can run short of memory: try once more alone.
             print('build failed; trying it again on its own', flush=True)
             again = subprocess.run(cmd, cwd=REPO, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                    text=True, encoding='utf-8', errors='replace')
@@ -47,6 +63,7 @@ def build():
                               out.splitlines()[-20:])
     if failed:
         sys.exit('build failed')
+    done.write_text('ok')
 
 
 def annotate(name, tail):
@@ -82,19 +99,29 @@ def main():
         p = subprocess.Popen([sys.executable, '-u', str(HERE / f'{name}.py')], cwd=HERE,
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                              encoding='utf-8', errors='replace')
+        # A suite that hangs is stopped (with everything it started) and
+        # reported, instead of holding up the run until the job times out.
+        timed_out = threading.Event()
+
+        def stop():
+            timed_out.set()
+            subprocess.run(['taskkill', '/T', '/F', '/PID', str(p.pid)], capture_output=True)
+        timer = threading.Timer(SUITE_TIMEOUT, stop)
+        timer.start()
         if serial:
             print(f'\n=== {name}', flush=True)
         lines = []
         for line in p.stdout:
-            if serial:
-                print(line, end='', flush=True)
+            # Live: each line as it comes, tagged with its suite when they run at once.
+            print(line if serial else f'[{name}] {line}', end='', flush=True)
             lines.append(line.rstrip())
         code = p.wait()
+        timer.cancel()
         secs = time.time() - t0
+        if timed_out.is_set():
+            lines.append(f'TIMEOUT: stopped after {SUITE_TIMEOUT // 60} minutes')
+            code = code or 1
         with lock:
-            if not serial:
-                print(f'\n=== {name} ({secs:.0f}s)', flush=True)
-                print('\n'.join(lines), flush=True)
             if code != 0:
                 annotate(name, lines[-30:])
         return name, code, secs
