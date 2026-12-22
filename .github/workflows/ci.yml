@@ -3,6 +3,10 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Weekly on main, so its caches are used and never expire (GitHub drops a
+  # cache unused for 7 days), and the advisory check runs even when quiet.
+  schedule:
+    - cron: "17 6 * * 1"
 
 # Actions are pinned to commits: a moved tag can't change what runs here.
 permissions:
@@ -27,9 +31,11 @@ jobs:
         with:
           persist-credentials: false
       # Dependencies compiled by an earlier run, keyed on the toolchain and
-      # Cargo.lock; only smk itself is rebuilt.
+      # Cargo.lock; only smk itself is rebuilt. Only main saves caches; pull
+      # requests read main's, so they never fill the repo's cache space.
       - name: Restore the Rust build cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: build-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
@@ -46,6 +52,16 @@ jobs:
       # The test build (synthetic input, fast work factor) must compile too.
       - run: cargo clippy --locked --all-targets --features e2e --message-format=short -- -D warnings
       - run: cargo test --locked
+      - name: Save the Rust build cache
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.build-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ steps.build-cache.outputs.cache-primary-key }}
 
   # Known vulnerabilities in dependencies (RustSec advisory database).
   audit:
@@ -58,10 +74,16 @@ jobs:
       # The advisory database itself is fetched fresh by every audit.
       - name: Restore cargo-audit
         id: audit-tool
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cargo/bin/cargo-audit
           key: cargo-audit-0.23.0-${{ runner.os }}
       - if: steps.audit-tool.outputs.cache-hit != 'true'
         run: cargo install cargo-audit --locked --version 0.23.0
+      - name: Save cargo-audit
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.audit-tool.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cargo-audit
+          key: cargo-audit-0.23.0-${{ runner.os }}
       - run: cargo audit

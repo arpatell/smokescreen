@@ -32,6 +32,8 @@ def build():
     # pipe nobody is reading would then hold up both for good.
     logs = REPO / 'target' / 'e2e-out' / 'build'
     logs.mkdir(parents=True, exist_ok=True)
+    done = REPO / 'target' / 'e2e-out' / 'build-ok'   # CI saves its build cache only if this exists
+    done.unlink(missing_ok=True)
 
     def start(i, cmd):
         f = open(logs / f'build-{i}.log', 'w', encoding='utf-8', errors='replace')
@@ -61,6 +63,7 @@ def build():
                               out.splitlines()[-20:])
     if failed:
         sys.exit('build failed')
+    done.write_text('ok')
 
 
 def annotate(name, tail):
