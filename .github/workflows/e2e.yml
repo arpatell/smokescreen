@@ -30,6 +30,20 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
+      # Dependencies compiled by an earlier run, keyed on the toolchain and
+      # the lock files; only smk itself is rebuilt.
+      - name: Restore the Rust build cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+            !target/e2e-out
+            tests/e2e/hookdll/target
+          key: e2e-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'tests/e2e/hookdll/Cargo.lock') }}
+          restore-keys: e2e-${{ runner.os }}-
       - name: Install Tesseract OCR
         run: choco install tesseract -y --no-progress
       - name: Install Python packages

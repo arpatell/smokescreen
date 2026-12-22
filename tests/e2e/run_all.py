@@ -3,10 +3,14 @@
     python tests/e2e/run_all.py            # build, then run all suites
     python tests/e2e/run_all.py --no-build # use the binaries already built
     python tests/e2e/run_all.py functional security   # only these suites
+    python tests/e2e/run_all.py --serial   # one suite at a time, output live
 
+The suites run at the same time (each has its own port, folder and
+off-screen window); each one's output is printed when it finishes.
 Exit code 0 only if every suite passed.
 """
-import os, subprocess, sys, time
+import os, subprocess, sys, threading, time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -20,9 +24,13 @@ def build():
         ['cargo', 'build', '--release', '--locked', '--features', 'e2e', '--target-dir', 'target/e2e'],
         ['cargo', 'build', '--release', '--manifest-path', 'tests/e2e/hookdll/Cargo.toml'],
     ]
+    # The two smk builds use separate target folders: build them at once.
     for cmd in steps:
         print('$', ' '.join(cmd), flush=True)
-        subprocess.run(cmd, cwd=REPO, check=True)
+    procs = [(cmd, subprocess.Popen(cmd, cwd=REPO)) for cmd in steps]
+    failed = [' '.join(cmd) for cmd, p in procs if p.wait() != 0]
+    if failed:
+        sys.exit('build failed: ' + '; '.join(failed))
 
 
 def annotate(name, tail):
@@ -42,21 +50,34 @@ def main():
         sys.exit('The end-to-end suites drive the Windows window so far. Porting them is welcome: see the macOS issue.')
     if '--no-build' not in sys.argv:
         build()
-    results = []
-    for name in args or SUITES:
-        print(f'\n=== {name}', flush=True)
+    serial = '--serial' in sys.argv
+    lock = threading.Lock()
+
+    def run(name):
         t0 = time.time()
         p = subprocess.Popen([sys.executable, '-u', str(HERE / f'{name}.py')], cwd=HERE,
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                              encoding='utf-8', errors='replace')
-        tail = []
+        if serial:
+            print(f'\n=== {name}', flush=True)
+        lines = []
         for line in p.stdout:
-            print(line, end='', flush=True)
-            tail = (tail + [line.rstrip()])[-30:]
+            if serial:
+                print(line, end='', flush=True)
+            lines.append(line.rstrip())
         code = p.wait()
-        results.append((name, code, time.time() - t0))
-        if code != 0:
-            annotate(name, tail)
+        secs = time.time() - t0
+        with lock:
+            if not serial:
+                print(f'\n=== {name} ({secs:.0f}s)', flush=True)
+                print('\n'.join(lines), flush=True)
+            if code != 0:
+                annotate(name, lines[-30:])
+        return name, code, secs
+
+    names = args or SUITES
+    with ThreadPoolExecutor(max_workers=1 if serial else len(names)) as pool:
+        results = list(pool.map(run, names))
     print('\n=== summary')
     for name, code, secs in results:
         print(f"{'PASS' if code == 0 else 'FAIL'}  {name}  ({secs:.0f}s)")
