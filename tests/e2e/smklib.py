@@ -256,7 +256,11 @@ def screenshot(hwnd, path, screen=False):
                 break
             time.sleep(0.1)
         time.sleep(0.3)   # let a pending redraw land
+        if not FRAMES[hwnd].exists():
+            raise RuntimeError(f'the window drew no frame in 5 s ({FRAMES[hwnd]}): did the safe start?')
         img = read_frame(FRAMES[hwnd])
+    else:
+        raise RuntimeError('no Smokescreen window was found to capture: did the safe start?')
     img.save(path)
     return img
 

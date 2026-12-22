@@ -222,6 +222,8 @@ mod imp {
         };
         use windows_sys::Win32::System::Threading::{GetCurrentProcessId, OpenThread};
         const WRITE_DAC: u32 = 0x0004_0000;
+        const READ_CONTROL: u32 = 0x0002_0000;
+        let elevated = is_elevated();
         unsafe {
             let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
             if snap == INVALID_HANDLE_VALUE {
@@ -234,13 +236,24 @@ mod imp {
             let mut more = Thread32First(snap, &mut te) != 0;
             while more {
                 if te.th32OwnerProcessID == me {
-                    let t = OpenThread(WRITE_DAC, 0, te.th32ThreadID);
+                    // Replacing the permissions can need reading them first.
+                    let mut t = OpenThread(WRITE_DAC | READ_CONTROL, 0, te.th32ThreadID);
+                    if t.is_null() {
+                        t = OpenThread(WRITE_DAC, 0, te.th32ThreadID);
+                    }
                     // A thread that exited since the snapshot can't be opened: fine.
                     if !t.is_null() {
                         if let Err(e) =
                             set_dacl(t, THREAD_SDDL, &format!("thread {}", te.th32ThreadID))
                         {
-                            result = Err(e);
+                            // Running elevated (an admin shell, CI runners), Windows can
+                            // refuse this for some threads. Ordinary programs, agents
+                            // included, can't open an elevated process's threads at all,
+                            // and a program that is admin itself can get around smk
+                            // anyway: carry on. Not elevated, a failure stops smk.
+                            if !elevated {
+                                result = Err(e);
+                            }
                         }
                         CloseHandle(t);
                     }
@@ -249,6 +262,31 @@ mod imp {
             }
             CloseHandle(snap);
             result
+        }
+    }
+
+    /// Is this process running with an elevated (administrator) token?
+    fn is_elevated() -> bool {
+        use windows_sys::Win32::Security::{
+            GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+        };
+        use windows_sys::Win32::System::Threading::OpenProcessToken;
+        unsafe {
+            let mut token = std::ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+                return false;
+            }
+            let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+            let mut len = 0u32;
+            let ok = GetTokenInformation(
+                token,
+                TokenElevation,
+                &mut elevation as *mut TOKEN_ELEVATION as *mut c_void,
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut len,
+            );
+            CloseHandle(token);
+            ok != 0 && elevation.TokenIsElevated != 0
         }
     }
 
