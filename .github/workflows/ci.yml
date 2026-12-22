@@ -28,9 +28,11 @@ jobs:
           persist-credentials: false
       - run: rustup component add clippy rustfmt
       - run: cargo fmt --check
-      - run: cargo clippy --locked --all-targets -- -D warnings
+      # Each compiler or clippy error becomes an annotation on the file and line.
+      - run: echo "::add-matcher::.github/rust-problem-matcher.json"
+      - run: cargo clippy --locked --all-targets --message-format=short -- -D warnings
       # The test build (synthetic input, fast work factor) must compile too.
-      - run: cargo clippy --locked --all-targets --features e2e -- -D warnings
+      - run: cargo clippy --locked --all-targets --features e2e --message-format=short -- -D warnings
       - run: cargo test --locked
 
   # Known vulnerabilities in dependencies (RustSec advisory database).
