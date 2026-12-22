@@ -21,7 +21,7 @@ python -m pip install -r tests/e2e/requirements.txt
 python tests/e2e/run_all.py
 ```
 
-`run_all.py` builds the release binary, the test build (`--features e2e`, which accepts synthetic input and uses a fast passphrase work factor; never shipped) and the hook test DLL at the same time, then runs the suites at the same time, printing each one's output when it finishes. `--serial` runs one suite at a time with its output live; `--no-build` skips the builds; naming suites runs only those (`python tests/e2e/run_all.py functional`).
+`run_all.py` builds the release binary, the test build (`--features e2e`, which accepts synthetic input and uses a fast passphrase work factor; never shipped) and the hook test DLL at the same time, then runs the suites at the same time, printing each line as it comes, tagged with its suite. A suite still running after 15 minutes is stopped and fails. `--serial` runs one suite at a time with its output live; `--no-build` skips the builds; naming suites runs only those (`python tests/e2e/run_all.py functional`).
 
 `security.py` first gives up every privilege but the one all programs have, so on an administrator account (such as GitHub's Windows runner) it still tests what an ordinary program could do.
 

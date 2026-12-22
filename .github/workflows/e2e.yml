@@ -19,7 +19,7 @@ jobs:
     # it with OCR. Throwaway vaults and dummy keys only; real HTTPS requests
     # to httpbin.org and postman-echo.com.
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
