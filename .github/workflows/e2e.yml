@@ -45,6 +45,9 @@ jobs:
             tests/e2e/hookdll/target
           key: e2e-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'tests/e2e/hookdll/Cargo.lock') }}
           restore-keys: e2e-${{ runner.os }}-
+      # Once, before the builds: two builds installing it at once collide.
+      - name: Install the pinned Rust toolchain
+        run: cargo --version
       - name: Install Tesseract OCR
         run: choco install tesseract -y --no-progress
       - name: Install Python packages
