@@ -24,6 +24,9 @@ kernel32.VirtualQueryEx.restype = ctypes.c_size_t
 # be hidden, so these show it on screen and type into it: leave the computer
 # alone while they run. Without it, nothing appears and nothing takes focus.
 SCREEN = '--screen' in sys.argv
+# Play an ordinary program: on an elevated account (GitHub's runner) this
+# suite would otherwise hold privileges that open any process.
+print(f'(dropped {drop_privileges()} privileges)', flush=True)
 cleanup = []
 import atexit
 atexit.register(lambda: [x.kill() for x in cleanup])
