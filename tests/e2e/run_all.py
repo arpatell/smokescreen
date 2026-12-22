@@ -25,12 +25,28 @@ def build():
         ['cargo', 'build', '--release', '--manifest-path', 'tests/e2e/hookdll/Cargo.toml'],
     ]
     # The two smk builds use separate target folders: build them at once.
-    for cmd in steps:
+    # Each one's output is printed when it finishes.
+    procs = [(cmd, subprocess.Popen(cmd, cwd=REPO, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    text=True, encoding='utf-8', errors='replace')) for cmd in steps]
+    outs = [(cmd, p.communicate()[0], p.returncode) for cmd, p in procs]
+    failed = False
+    for cmd, out, code in outs:
         print('$', ' '.join(cmd), flush=True)
-    procs = [(cmd, subprocess.Popen(cmd, cwd=REPO)) for cmd in steps]
-    failed = [' '.join(cmd) for cmd, p in procs if p.wait() != 0]
+        print(out, flush=True)
+        if code != 0:
+            # Builds side by side can run short of memory: try once more alone.
+            print('build failed; trying it again on its own', flush=True)
+            again = subprocess.run(cmd, cwd=REPO, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                   text=True, encoding='utf-8', errors='replace')
+            print(again.stdout, flush=True)
+            if again.returncode != 0:
+                annotate('build (' + ' '.join(cmd[2:]) + ')', again.stdout.splitlines()[-30:])
+                failed = True
+            else:
+                annotate_note(f'build ({" ".join(cmd[2:])}) failed side by side, passed alone',
+                              out.splitlines()[-20:])
     if failed:
-        sys.exit('build failed: ' + '; '.join(failed))
+        sys.exit('build failed')
 
 
 def annotate(name, tail):
@@ -38,10 +54,18 @@ def annotate(name, tail):
     (annotations can be read without signing in; logs can't)."""
     if not os.environ.get('GITHUB_ACTIONS'):
         return
-    fails = [l for l in tail if l.startswith('FAIL ') or 'Error' in l or 'Traceback' in l]
+    fails = [l for l in tail if l.startswith('FAIL ') or 'Error' in l or 'error' in l or 'Traceback' in l]
     text = '\n'.join((fails[:8] + ['---'] if fails else []) + tail[-15:])
     text = text.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
-    print(f'::error title=e2e suite {name} failed::{text}', flush=True)
+    print(f'::error title=e2e {name} failed::{text}', flush=True)
+
+
+def annotate_note(title, lines):
+    """A warning annotation: something to look at that didn't fail the run."""
+    if not os.environ.get('GITHUB_ACTIONS'):
+        return
+    text = '\n'.join(lines).replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
+    print(f'::warning title={title}::{text}', flush=True)
 
 
 def main():
@@ -85,4 +109,9 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    except Exception:
+        import traceback
+        annotate('runner', traceback.format_exc().splitlines())
+        raise
