@@ -546,7 +546,12 @@ impl Vault {
 /// (which would store it in plain text).
 pub fn looks_like_site(arg: &str) -> bool {
     // Keys mix cases and use `_ = +`; site names as people type them don't.
-    if !arg
+    // The path of a URL can hold anything: only its host counts.
+    let host = match arg.split_once("://") {
+        Some(("https" | "http", rest)) => rest.split('/').next().unwrap_or(""),
+        _ => arg,
+    };
+    if !host
         .chars()
         .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "-.*:/".contains(c))
     {
@@ -745,6 +750,7 @@ mod tests {
             "api.example.com",
             "mainnet.helius-rpc.com",
             "https://api.openai.com/v1",
+            "https://api.example.com/V1/Some_Path?x=1",
             "*.example.co.uk",
             "example.io",
         ] {

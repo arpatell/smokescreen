@@ -331,6 +331,51 @@ for host in ('httpbin.org', 'postman-echo.com'):
     r = client('echo', host, 'MULTI2_KEY')
     check(f'...and the key reaches each of them ({host}, echo masked)', r.get('auth') == 'Bearer ' + '*' * len(VALUES['MULTI2_KEY']), r)
 
+# ---- 11. commands that say which one is meant, --help and --dry-run --------
+def keys():
+    return {k['name']: k for k in json.loads(s.run('list', '--json')[1])}
+
+before = vp.read_text()
+for args, want in [(('reserve', 'DRY_KEY', 'https://mcp.example.com/Mcp'), 'mcp.example.com'),
+                   (('DRY_KEY', '*.example.com,api.example.org'), '*.example.com, api.example.org'),
+                   (('set', 'DRY_KEY', 'dry-dummy-value', 'api.example.com'), 'api.example.com')]:
+    code, out, err = s.run(*args, '--dry-run')
+    check(f'--dry-run shows the outcome ({args[0]})', code == 0 and out.startswith('Would') and want in out and 'dry-dummy' not in out, out + err)
+code, out, err = s.run('reserve', 'BEARER_KEY', 'example.com', '--dry-run')
+check('--dry-run reports what would be refused', code != 0 and 'needs your approval' in err, out + err)
+check('--dry-run changed nothing', vp.read_text() == before)
+for cmd in ['reserve', 'set', 'list', 'import', 'reveal', 'rotate', 'sites', 'rm', 'ui', 'status', 'start', 'stop', 'uninstall']:
+    code, out, err = s.run(cmd, '--help')
+    check(f'`smk {cmd} --help` explains it and does nothing', code == 0 and out.startswith('smk ') and cmd in out.splitlines()[0] and s.status() is not None, out + err)
+check('...nothing changed', vp.read_text() == before)
+code, out, err = s.run('reserve', 'RES_KEY', 'https://httpbin.org/Some/Path')
+check('reserve sets up the site only', code == 0 and keys().get('RES_KEY', {}).get('sites') == ['httpbin.org'] and keys()['RES_KEY']['pending'] is True, out + err)
+for v_ in ['sk-dummy-not-a-site', 'eyJhbGciOi.eyJzdWIiOi.SflKxwRJSM']:
+    code, out, err = s.run('reserve', 'RES2_KEY', v_)
+    check('reserve refuses a value, without repeating or storing it', code != 0 and v_ not in out + err and v_.lower() not in vp.read_text().lower() and 'RES2_KEY' not in keys(), out + err)
+VALUES['RES_KEY'] = 'dummy-value.example.com'   # looks like a site
+code, out, err = s.run('set', 'RES_KEY', VALUES['RES_KEY'])
+check('set takes the value as a value even if it looks like a site', code == 0 and keys()['RES_KEY']['pending'] is False and keys()['RES_KEY']['sites'] == ['httpbin.org'], out + err)
+code, out, err = s.run('set', 'RES_KEY', 'another-dummy-value')
+check('set cannot replace a value', code != 0 and 'rotate' in err, out + err)
+
+# A sandboxed agent can reach the safe but not the smk folder: the terminal
+# commands get everything from the safe. (Here: a folder with no vault in it.)
+away = SCR / 't' / 'func-away'; away.mkdir(exist_ok=True)
+aenv = dict(s.env, SMOKESCREEN_HOME=str(away))
+code, out, err = s.run('list', env=aenv)
+check('list works without reading the vault file', code == 0 and 'BEARER_KEY' in out, out + err)
+code, out, err = s.run('reserve', 'AWAY_KEY', 'example.com', env=aenv)
+check('reserve works without reading the vault file', code == 0 and 'AWAY_KEY' in keys(), out + err)
+code, out, err = s.run('status', env=aenv)
+check('status counts the keys without reading the vault file', f'{len(keys())} keys' in out, out + err)
+denied = away / 'vault.json'; denied.write_text('{}')
+me = subprocess.run(['whoami'], capture_output=True, text=True).stdout.strip()
+subprocess.run(['icacls', str(denied), '/deny', f'{me}:(R)'], capture_output=True)
+code, out, err = s.run('list', env=dict(aenv, SMOKESCREEN_PORT='47999'))
+subprocess.run(['icacls', str(denied), '/remove:d', me], capture_output=True)
+check('with neither the safe nor the file, list says what to allow', code != 0 and 'sandbox' in err and '127.0.0.1:47999' in err, out + err)
+
 s.kill()
 ok = summary()
 sys.exit(0 if ok else 1)
