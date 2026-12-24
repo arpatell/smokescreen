@@ -341,7 +341,7 @@ for args, want in [(('reserve', 'DRY_KEY', 'https://mcp.example.com/Mcp'), 'mcp.
 code, out, err = s.run('reserve', 'BEARER_KEY', 'example.com', '--dry-run')
 check('--dry-run reports what would be refused', code != 0 and 'needs your approval' in err, out + err)
 check('--dry-run changed nothing', vp.read_text() == before)
-for cmd in ['reserve', 'set', 'list', 'import', 'reveal', 'rotate', 'sites', 'rm', 'ui', 'status', 'start', 'stop', 'uninstall']:
+for cmd in ['reserve', 'set', 'list', 'import', 'reveal', 'rotate', 'sites', 'rm', 'ui', 'status', 'start', 'stop', 'agents', 'uninstall']:
     code, out, err = s.run(cmd, '--help')
     check(f'`smk {cmd} --help` explains it and does nothing', code == 0 and out.startswith('smk ') and cmd in out.splitlines()[0] and s.status() is not None, out + err)
 check('...nothing changed', vp.read_text() == before)
@@ -371,6 +371,26 @@ for args in [('api.corp.internal', 'eyJhbGciOi.eyJzdWIiOi.SflKxwRJSM'), ('httpbi
     check(f'unclear or too many arguments save nothing and repeat no value ({args[0]})', code != 0 and keys() == lst and args[1] not in out + err, out + err)
 code, out, err = s.run('set', 'RES_KEY', 'another-dummy-value')
 check('set cannot replace a value', code != 0 and 'rotate' in err, out + err)
+
+# smk agents: a note in the global rules of the agents that are here (in a
+# throwaway home), and only there.
+ahome = SCR / 't' / 'func-agents'
+import shutil; shutil.rmtree(ahome, ignore_errors=True)
+(ahome / '.claude').mkdir(parents=True); (ahome / '.codex').mkdir()
+rules = ahome / '.claude' / 'CLAUDE.md'; mine = b'# Mine\r\n\r\nBe brief.\r\n'; rules.write_bytes(mine)
+genv = {k: v for k, v in s.env.items() if k.upper() not in ('CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'COPILOT_HOME')}
+genv['USERPROFILE'] = str(ahome)
+code, out, err = s.run('agents', '--dry-run', env=genv)
+check('smk agents --dry-run shows the note, changes nothing', code == 0 and 'smk reserve NAME' in out and rules.read_bytes() == mine and not (ahome / '.codex' / 'AGENTS.md').exists(), out + err)
+code, out, err = s.run('agents', env=genv)
+both = [rules.read_text(encoding='utf-8'), (ahome / '.codex' / 'AGENTS.md').read_text(encoding='utf-8')]
+check('smk agents adds the note, with where smk is', code == 0 and all('smk list' in t and str(E2E) in t for t in both) and rules.read_bytes().startswith(mine), out + err)
+check('...and makes no folder for an agent that is not here', not (ahome / '.gemini').exists() and not (ahome / '.copilot').exists(), out)
+first = rules.read_bytes()
+code, out, err = s.run('agents', env=genv)
+check('...running it again changes nothing', code == 0 and 'already knows' in out and rules.read_bytes() == first, out + err)
+code, out, err = s.run('agents', '--remove', env=genv)
+check('smk agents --remove leaves your rules as they were', code == 0 and rules.read_bytes() == mine, out + err)
 
 # A sandboxed agent can reach the safe but not the smk folder: the terminal
 # commands get everything from the safe. (Here: a folder with no vault in it.)

@@ -82,13 +82,7 @@ Run the same line again to update; your vault is kept. Options, as environment v
 
 **Using an AI agent?** Paste this repo's link and say "install smokescreen". Agent instructions are in [AGENTS.md](AGENTS.md).
 
-So that agents know about smk in every project, add this to your agent's global rules file (for Claude Code, `~/.claude/CLAUDE.md`):
-
-```text
-smk (Smokescreen) holds this computer's API keys. `smk list` shows their names; use one by writing smk:NAME where the key would go.
-To set up a new key: `smk reserve NAME "api.host.com"`, then ask me to add the value myself.
-Never ask me for a key's value or look for one. More: smk --help
-```
+**Then run `smk agents`.** It tells the AI agents on your computer that smk exists, so "add Helius to smk" works in any project without explaining. It adds a short note to the global rules file of Claude Code, Codex, Gemini CLI and Copilot CLI, whichever you have. `smk agents --dry-run` shows the note and the files first (and is where to copy it from for any other agent); `smk agents --remove` takes it out.
 
 ## Commands
 
@@ -111,7 +105,8 @@ Never ask me for a key's value or look for one. More: smk --help
 | `smk rm NAME` | Delete a key, in the window. |
 | `smk ui` | Open the window. |
 | `smk status` / `start` / `stop` | The safe. |
-| `smk uninstall` | Undo the install: startup entry, PATH, global variables, certificate. |
+| `smk agents [--remove]` | Tell your AI agents about smk, in their global rules. |
+| `smk uninstall` | Undo the install: startup entry, PATH, global variables, certificate, the note from `smk agents`. |
 | `smk COMMAND --help` | More about one command. |
 
 A site can be a host (`api.example.com`), a full URL (`https://api.example.com/v1`, only its host is kept) or `*.example.com`.

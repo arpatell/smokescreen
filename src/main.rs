@@ -1,3 +1,4 @@
+mod agents;
 mod dotenv;
 mod history;
 mod platform;
@@ -86,6 +87,13 @@ fn dispatch(args: Vec<String>) -> Result<ExitCode> {
             no_args(rest)?;
             stop()?;
         }
+        "agents" => {
+            if let Some(bad) = rest.iter().find(|a| *a != "--remove" && *a != "--dry-run") {
+                return Err(format!("unexpected `{bad}`. usage: smk agents [--remove]"));
+            }
+            let has = |f: &str| rest.iter().any(|a| a == f);
+            agents::run(has("--remove"), has("--dry-run"))?;
+        }
         "uninstall" => uninstall(rest)?,
         // Internal, run by the install scripts and the startup entries.
         "__setup" => setup(rest)?,
@@ -142,6 +150,8 @@ fn help() -> String {
   smk ui                      open the window
 
   smk status | start | stop   the safe (the background process holding keys)
+  smk agents                  tell your AI agents about smk: adds a short note to
+                              their global rules (--remove takes it out)
   smk uninstall               remove smk's startup entry and global settings
   smk COMMAND --help          more about one command
 
@@ -165,7 +175,8 @@ it wherever the key would go, also in a config file:
   curl -H \"Authorization: Bearer smk:ACME_API_KEY\" https://api.acme.com/v1/me
   {\"headers\": {\"Authorization\": \"Bearer smk:ACME_API_KEY\"}}
 Works in auth headers (Authorization, X-Api-Key, X-<Vendor>-Token...) and key
-URL parameters (?api_key=), in programs that use HTTPS_PROXY.
+URL parameters (?api-key=, ?api_key=, ?key=, ?token=), in programs that use
+HTTPS_PROXY.
 ";
 
 /// `smk COMMAND --help`. None for a command without help of its own.
@@ -186,7 +197,8 @@ fn help_for(command: &str) -> Option<String> {
         "ui" | "open" => "smk ui\n\nOpens the Smokescreen window.\n".into(),
         "status" => "smk status\n\nShows the vault, the safe, and whether this terminal uses smk.\n".into(),
         "start" | "stop" => "smk start | stop\n\nStart or stop the safe. While it is stopped, programs can't use keys.\n".into(),
-        "uninstall" => "smk uninstall\n\nRemoves smk's startup entry, PATH entry and global settings. Keeps your vault.\n".into(),
+        "agents" => "smk agents [--remove] [--dry-run]\n\nTells the AI agents on this computer that smk exists, so \"add X to smk\" works in\nany project: adds a short note to the global rules of Claude Code, Codex, Gemini\nCLI and Copilot CLI (the ones you have). Run it again to update the note.\n  --remove    take the note out again\n  --dry-run   show the note and the files, change nothing\n".into(),
+        "uninstall" => "smk uninstall\n\nRemoves smk's startup entry, PATH entry, global settings and the note from\n`smk agents`. Keeps your vault.\n".into(),
         "help" | "-h" | "--help" | "version" | "-V" | "--version" => help(),
         name if vault::valid_name(name) && !name.starts_with("__") => format!(
             "smk NAME \"value\" \"site\"      add a key (in either order)\nsmk NAME \"site\"              its site now, its value later\nsmk NAME \"value\"             the value of a key set up that way\nsmk NAME - [\"site\"] < file   the value from stdin\n  --dry-run   check it, change nothing\n\nTo say which one is meant: smk reserve NAME \"site\", smk set NAME \"value\"\n\n{SITES}\n{USING}"
@@ -975,6 +987,7 @@ fn setup(rest: &[String]) -> Result<()> {
         println!("Next: choose your passphrase in the Smokescreen window that just opened.");
     }
     println!("The safe starts when you log in. Open a new terminal so programs use smk.");
+    println!("To tell your AI agents about smk, in every project: smk agents");
     Ok(())
 }
 
@@ -983,6 +996,8 @@ fn uninstall(rest: &[String]) -> Result<()> {
     if platform::touch_global() {
         platform::autostart_remove()?;
         platform::untrust_ca();
+        // A rules file it can't change is reported, not a reason to stop here.
+        let _ = agents::run(true, false);
         #[cfg(windows)]
         if let Some(dir) = std::env::current_exe()
             .ok()
