@@ -492,6 +492,15 @@ pub fn run(safe: Arc<Safe>) -> vault::Result<()> {
     event_loop.run_app(&mut app).map_err(|e| e.to_string())
 }
 
+/// What the window says after saving a value.
+fn saved(done: &str, name: &str, value: &str) -> String {
+    if value.chars().count() < vault::MIN_VALUE {
+        format!("{done} {name} - TOO SHORT FOR PROGRAMS TO USE")
+    } else {
+        format!("{done} {name}")
+    }
+}
+
 impl App {
     fn say(&mut self, msg: impl Into<String>, err: bool) {
         self.message = (msg.into().to_ascii_uppercase(), err);
@@ -754,7 +763,7 @@ impl App {
                         }
                         self.safe
                             .replace(n, Some(&v), None)
-                            .map(|_| format!("ROTATED {n}"))
+                            .map(|_| saved("ROTATED", n, &v))
                     }
                     Edit::Sites(n) => {
                         let s = self.take(F::Edit);
@@ -834,10 +843,8 @@ impl App {
                         self.fields.remove(&F::Value);
                         self.fields.remove(&F::Sites);
                         self.load_rows();
-                        self.say(
-                            format!("{} {name}", if exists { "REPLACED" } else { "ADDED" }),
-                            false,
-                        );
+                        let done = if exists { "REPLACED" } else { "ADDED" };
+                        self.say(saved(done, &name, &value), false);
                     }
                     Err(e) => self.say(e, true),
                 }

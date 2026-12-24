@@ -73,8 +73,6 @@ check('name differing only in case refused', code != 0 and 'case' in err, err)
 for bad in ['PATH', 'HTTPS_PROXY', 'path', 'SMOKESCREEN_HOME', 'NODE_OPTIONS']:
     code, out, err = s.run(bad, 'x')
     check(f'system name {bad} refused', code != 0 and 'system' in err, err)
-code, out, err = s.run('SHORT_KEY', '1234567', 'httpbin.org')
-check('value shorter than 8 characters refused', code != 0 and 'shorter than 8' in err and 'SHORT_KEY' not in s.run('list')[1], out + err)
 for wild in ['*.github.io', '*.co.uk', '*.vercel.app']:
     code, out, err = s.run('WILD_KEY', 'wild-dummy-value', wild)
     check(f'wildcard over a public suffix refused ({wild})', code != 0 and 'anybody' in err and 'WILD_KEY' not in s.run('list')[1], out + err)
@@ -311,8 +309,7 @@ vp.write_text(json.dumps(v))
 
 # ---- 10. several sites per key (last: these keys would shift the window's
 # rows and bind postman-echo.com for the checks above) -------------------
-for label, args in [('separate arguments', ('httpbin.org', 'postman-echo.com')),
-                    ('commas', ('httpbin.org,postman-echo.com',)),
+for label, args in [('commas', ('httpbin.org,postman-echo.com',)),
                     ('commas and spaces', ('postman-echo.com, httpbin.org',))]:
     code, out, err = s.run('MULTI_KEY', *args)
     lst = {k['name']: k for k in json.loads(s.run('list', '--json')[1])}
@@ -324,7 +321,7 @@ lst = {k['name']: k for k in json.loads(s.run('list', '--json')[1])}
 check('site-only: a well-known name given only sites is not given them as its value',
       code == 0 and lst.get('MISTRAL_API_KEY', {}).get('pending') is True, (out + err, lst.get('MISTRAL_API_KEY')))
 VALUES['MULTI2_KEY'] = 'multi-dummy-value-7'
-code, out, err = s.run('MULTI2_KEY', VALUES['MULTI2_KEY'], 'httpbin.org', 'postman-echo.com')
+code, out, err = s.run('MULTI2_KEY', VALUES['MULTI2_KEY'], 'httpbin.org,postman-echo.com')
 lst = {k['name']: k for k in json.loads(s.run('list', '--json')[1])}
 check('a value with several sites keeps them all', code == 0 and lst.get('MULTI2_KEY', {}).get('sites') == ['httpbin.org', 'postman-echo.com'], (out + err, lst.get('MULTI2_KEY')))
 for host in ('httpbin.org', 'postman-echo.com'):
@@ -356,6 +353,22 @@ for v_ in ['sk-dummy-not-a-site', 'eyJhbGciOi.eyJzdWIiOi.SflKxwRJSM']:
 VALUES['RES_KEY'] = 'dummy-value.example.com'   # looks like a site
 code, out, err = s.run('set', 'RES_KEY', VALUES['RES_KEY'])
 check('set takes the value as a value even if it looks like a site', code == 0 and keys()['RES_KEY']['pending'] is False and keys()['RES_KEY']['sites'] == ['httpbin.org'], out + err)
+code, out, err = s.run('SHORT_KEY', '1', 'httpbin.org')
+check('a short value is saved, and says programs cannot use it', code == 0 and "can't use it" in out and keys().get('SHORT_KEY', {}).get('pending') is False, out + err)
+r = client('echo', 'httpbin.org', 'SHORT_KEY')
+check('...it is never sent, and does not garble replies', r.get('auth') == 'Bearer smk:SHORT_KEY', r)
+lst = keys()
+for args in [('TWO_KEY', 'hi.com', 'bruh.com'), ('reserve', 'TWO_KEY', 'hi.com', 'bruh.com')]:
+    code, out, err = s.run(*args)
+    check(f'two sites in two arguments are refused, pointing to commas ({len(args)} arguments)', code != 0 and '"hi.com,bruh.com"' in err and keys() == lst, out + err)
+for label, args in [('the site first', ('httpbin.org,postman-echo.com', 'order-dummy-value')), ('a JWT as the value', ('httpbin.org', 'eyJhbGciOi.eyJzdWIiOi.SflKxwRJSM'))]:
+    code, out, err = s.run('ORDER_KEY' + str(len(label)), *args)
+    k = keys().get('ORDER_KEY' + str(len(label)), {})
+    check(f'value and site work in either order ({label})', code == 0 and k.get('pending') is False and k.get('sites') == args[0].split(','), (out + err, k))
+lst = keys()
+for args in [('api.corp.internal', 'eyJhbGciOi.eyJzdWIiOi.SflKxwRJSM'), ('httpbin.org', 'abc.def-dummy'), ('one-dummy-value', 'httpbin.org', 'postman-echo.com')]:
+    code, out, err = s.run('UNCLEAR_KEY', *args)
+    check(f'unclear or too many arguments save nothing and repeat no value ({args[0]})', code != 0 and keys() == lst and args[1] not in out + err, out + err)
 code, out, err = s.run('set', 'RES_KEY', 'another-dummy-value')
 check('set cannot replace a value', code != 0 and 'rotate' in err, out + err)
 

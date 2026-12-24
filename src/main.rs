@@ -129,8 +129,8 @@ fn help() -> String {
       --clear                 then replace each value in the file with smk:NAME
 
   For scripts and agents, saying which one is meant:
-  smk reserve NAME SITE...    a key's site only, never a value
-  smk set NAME VALUE [SITE...]
+  smk reserve NAME \"site\"      a key's site only, never a value
+  smk set NAME \"value\" [\"site\"]
                               a key's value, even if it looks like a site
       --dry-run               check any of these without changing anything
 
@@ -153,8 +153,8 @@ fn help() -> String {
 
 const SITES: &str = "\
 Sites: a host (api.example.com), a full URL (https://api.example.com/v1, only
-its host is kept) or *.example.com for every subdomain. Several: \"a.com,b.com\"
-or \"a.com\" \"b.com\". Example:
+its host is kept) or *.example.com for every subdomain. Several go in
+one list with commas: \"a.com,b.com\". Example:
   smk reserve ACME_API_KEY \"https://mcp.acme.com/mcp\"
 ";
 
@@ -172,16 +172,16 @@ URL parameters (?api_key=), in programs that use HTTPS_PROXY.
 fn help_for(command: &str) -> Option<String> {
     let text = match command {
         "reserve" => format!(
-            "smk reserve NAME SITE... [--dry-run]\n\nSet up a key with only its site; its value is added later with\n`smk NAME \"value\"`. Never takes a value: anything that isn't a site is refused.\nRun it again to change the site, until the key has a value.\n\n{SITES}"
+            "smk reserve NAME \"site\" [--dry-run]\n\nSet up a key with only its site; its value is added later with\n`smk NAME \"value\"`. Never takes a value: anything that isn't a site is refused.\nRun it again to change the site, until the key has a value.\n\n{SITES}"
         ),
         "set" => format!(
-            "smk set NAME VALUE [SITE...] [--dry-run]\nsmk set NAME - [SITE...] < file\n\nAdd a key's value. Same as `smk NAME \"value\"`, but VALUE is never taken for a\nsite. The site can be left out if the key already has one (smk reserve) or has\na known name like OPENAI_API_KEY.\n\n{SITES}"
+            "smk set NAME \"value\" [\"site\"] [--dry-run]\nsmk set NAME - [\"site\"] < file\n\nAdd a key's value. Same as `smk NAME \"value\"`, but the value is never taken for a\nsite. The site can be left out if the key already has one (smk reserve) or has\na known name like OPENAI_API_KEY.\n\n{SITES}"
         ),
         "list" | "ls" => "smk list [--json]\n\nNames, sites and dates, never values. NO VALUE: set up with its site, waiting\nfor its value. --json: [{\"name\", \"sites\", \"updated\", \"pending\", \"tampered\"}]\n".into(),
         "import" => "smk import FILE... [NAME=site...] [--dry-run] [--clear]\nsmk import --find [DIR] [NAME=site...] [--dry-run] [--clear]\n\nAdd every key from dotenv files. Keys already in the vault are left alone.\n  NAME=site   the site for a name smk doesn't know\n  --find      search DIR (default: here) for dotenv files\n  --dry-run   show what would be added, change nothing\n  --clear     then replace each added value in the file with smk:NAME\n".into(),
         "reveal" => "smk reveal NAME\n\nOpens the Smokescreen window, which shows the value after your passphrase.\n".into(),
         "rotate" => "smk rotate NAME\n\nOpens the Smokescreen window to replace the value, after your passphrase.\n".into(),
-        "sites" => "smk sites NAME\n\nOpens the Smokescreen window to change where a key may be sent, after your\npassphrase. For a key without a value yet, use: smk reserve NAME SITE...\n".into(),
+        "sites" => "smk sites NAME\n\nOpens the Smokescreen window to change where a key may be sent, after your\npassphrase. For a key without a value yet, use: smk reserve NAME \"site\"\n".into(),
         "rm" | "delete" => "smk rm NAME\n\nOpens the Smokescreen window to delete a key, after your passphrase.\n".into(),
         "ui" | "open" => "smk ui\n\nOpens the Smokescreen window.\n".into(),
         "status" => "smk status\n\nShows the vault, the safe, and whether this terminal uses smk.\n".into(),
@@ -189,7 +189,7 @@ fn help_for(command: &str) -> Option<String> {
         "uninstall" => "smk uninstall\n\nRemoves smk's startup entry, PATH entry and global settings. Keeps your vault.\n".into(),
         "help" | "-h" | "--help" | "version" | "-V" | "--version" => help(),
         name if vault::valid_name(name) && !name.starts_with("__") => format!(
-            "smk NAME \"value\" \"site\"      add a key\nsmk NAME \"site\"              its site now, its value later\nsmk NAME \"value\"             the value of a key set up that way\nsmk NAME - [\"site\"] < file   the value from stdin\n  --dry-run   check it, change nothing\n\nTo say which one is meant: smk reserve NAME SITE..., smk set NAME VALUE\n\n{SITES}\n{USING}"
+            "smk NAME \"value\" \"site\"      add a key (in either order)\nsmk NAME \"site\"              its site now, its value later\nsmk NAME \"value\"             the value of a key set up that way\nsmk NAME - [\"site\"] < file   the value from stdin\n  --dry-run   check it, change nothing\n\nTo say which one is meant: smk reserve NAME \"site\", smk set NAME \"value\"\n\n{SITES}\n{USING}"
         ),
         _ => return None,
     };
@@ -316,7 +316,7 @@ enum Given {
     Value,
 }
 
-/// `smk NAME "value" ["site"...]`, `smk NAME "site"` (set up a key's site
+/// `smk NAME "value" "site"`, `smk NAME "site"` (set up a key's site
 /// now, its value later) and `smk NAME "value"` (fill in that value, or a
 /// well-known name whose site smk knows).
 fn add(name: &str, rest: &[String], given: Given) -> Result<()> {
@@ -337,12 +337,10 @@ fn add(name: &str, rest: &[String], given: Given) -> Result<()> {
     };
     let dry_run = rest.iter().any(|a| a == "--dry-run");
     let rest: Vec<String> = rest.iter().filter(|a| *a != "--dry-run").cloned().collect();
-    let Some((first, rest)) = rest.split_first() else {
-        return Err(usage());
-    };
-    if let Some(bad) = rest.iter().chain([first]).find(|a| a.starts_with("--")) {
+    if let Some(bad) = rest.iter().find(|a| a.starts_with("--")) {
         return Err(format!("unknown option `{bad}`. {}", usage()));
     }
+    let (value, site) = value_and_site(name, &rest, given, &usage())?;
     let keys = keys()?;
     if let Some(twin) = keys
         .iter()
@@ -355,24 +353,10 @@ fn add(name: &str, rest: &[String], given: Given) -> Result<()> {
     }
     let existing = keys.iter().find(|k| k["name"] == name);
     let has_value = existing.is_some_and(|e| e["pending"].as_bool() != Some(true));
-    // Only sites, no value (one or several, as separate arguments or with
-    // commas between them): set the key up without one.
-    let parts: Vec<&str> = std::iter::once(first)
-        .chain(rest)
-        .flat_map(|a| a.split([',', ' ']))
-        .filter(|p| !p.trim().is_empty())
-        .collect();
-    let all_sites =
-        first != "-" && !parts.is_empty() && parts.iter().all(|p| vault::looks_like_site(p));
-    if given == Given::Sites && !all_sites {
-        // Not repeated back, and never stored: it may be the key itself.
-        return Err(format!(
-            "that isn't a site, so nothing was saved. {} (a host, a URL or *.example.com)",
-            usage()
-        ));
-    }
-    if all_sites && given != Given::Value {
-        let hosts = vault::normalize_hosts(&parts)?;
+    let given_sites = vault::normalize_hosts(&site.into_iter().collect::<Vec<_>>())?;
+    // Only a site, no value: set the key up without one.
+    let Some(typed) = value else {
+        let hosts = given_sites;
         if has_value {
             return Err(format!(
                 "{name} is already in the vault with a value. Changing its sites needs your approval: smk sites {name}"
@@ -398,13 +382,13 @@ fn add(name: &str, rest: &[String], given: Given) -> Result<()> {
             sites_of(&v)
         );
         return Ok(());
-    }
+    };
     if has_value {
         return Err(format!(
             "{name} is already in the vault. Replacing it needs your approval: smk rotate {name}"
         ));
     }
-    let mut sites = vault::normalize_hosts(rest)?;
+    let mut sites = given_sites;
     if sites.is_empty() {
         match existing {
             // Waiting for its value, with the sites it was set up with (maybe
@@ -421,11 +405,11 @@ fn add(name: &str, rest: &[String], given: Given) -> Result<()> {
                     })
                     .unwrap_or_default();
                 if !dry_run
-                    && first != "-"
+                    && typed != "-"
                     && std::io::stdin().is_terminal()
                     && !confirm(name, &sites)?
                 {
-                    forget_typed(first);
+                    forget_typed(name, typed);
                     return Err(format!(
                         "nothing saved. To send {name} somewhere else: smk {name} \"value\" \"site\""
                     ));
@@ -446,10 +430,10 @@ fn add(name: &str, rest: &[String], given: Given) -> Result<()> {
         );
         return Ok(());
     }
-    let value = if first == "-" {
+    let value = if typed == "-" {
         read_value()?
     } else {
-        first.clone()
+        typed.to_string()
     };
     need_vault()?;
     if value.is_empty() {
@@ -470,19 +454,79 @@ fn add(name: &str, rest: &[String], given: Given) -> Result<()> {
             .unwrap_or("the safe refused")
             .to_string());
     }
-    println!("Added {name} (sent only to {})", sites_of(&v));
-    if first != "-" {
-        forget_typed(&value);
+    if value.chars().count() < vault::MIN_VALUE {
+        println!(
+            "Saved {name}. It is under {} characters, so programs can't use it: smk can't hide something that short in a site's replies. See it in the window: smk reveal {name}",
+            vault::MIN_VALUE
+        );
+    } else {
+        println!("Added {name} (sent only to {})", sites_of(&v));
+    }
+    if typed != "-" {
+        forget_typed(name, &value);
     }
     Ok(())
 }
 
+/// Which argument is the value and which the site (or several sites, with
+/// commas between them). With both, either may come first. A value taken for a
+/// site would be stored in plain text, so anything unclear is refused, without
+/// repeating it.
+fn value_and_site<'a>(
+    name: &str,
+    args: &'a [String],
+    given: Given,
+    usage: &str,
+) -> Result<(Option<&'a str>, Option<&'a str>)> {
+    let every = |arg: &str, test: fn(&str) -> bool| {
+        let mut parts = arg.split([',', ' ']).filter(|p| !p.is_empty()).peekable();
+        parts.peek().is_some() && parts.all(test)
+    };
+    let is_site = |a: &str| every(a, vault::looks_like_site);
+    let shaped = |a: &str| every(a, vault::site_shaped);
+    let not_a_site = || {
+        format!("that isn't a site, so nothing was saved. {usage} (a host, a URL or *.example.com)")
+    };
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    if args.len() > 1 && args.iter().all(|a| is_site(a)) && given != Given::Value {
+        return Err(format!(
+            "those are all sites. For several, use one list with commas: smk {}{name} \"{}\"",
+            if given == Given::Sites {
+                "reserve "
+            } else {
+                ""
+            },
+            args.join(",")
+        ));
+    }
+    match (given, args.as_slice()) {
+        (_, []) => Err(usage.into()),
+        (Given::Sites, [a]) if is_site(a) => Ok((None, Some(a))),
+        (Given::Sites, [_]) => Err(not_a_site()),
+        (Given::Either, [a]) if is_site(a) => Ok((None, Some(a))),
+        (Given::Either | Given::Value, [a]) => Ok((Some(a), None)),
+        (Given::Either, [site, value]) if is_site(site) && !shaped(value) => {
+            Ok((Some(value), Some(site)))
+        }
+        (Given::Either, [a, b]) if is_site(a) && !is_site(b) => Err(format!(
+            "can't tell which one is the site, so nothing was saved. Say it with: smk set {name} \"value\" \"site\""
+        )),
+        (Given::Either | Given::Value, [value, site]) if shaped(site) => {
+            Ok((Some(value), Some(site)))
+        }
+        (Given::Either | Given::Value, [_, _]) => Err(not_a_site()),
+        _ => Err(format!(
+            "too many arguments. Several sites go in one list with commas: \"a.com,b.com\". {usage}"
+        )),
+    }
+}
+
 /// A value typed as an argument is in the shell's history: take it out, and
 /// have the safe keep it out (bash writes its history again when it closes).
-fn forget_typed(value: &str) {
-    let kept_out =
-        send_values("/smk/forget", &json!({ "value": value })).is_ok_and(|(code, _)| code == 200);
-    if history::scrub(value) {
+fn forget_typed(name: &str, value: &str) {
+    let kept_out = send_values("/smk/forget", &json!({ "name": name, "value": value }))
+        .is_ok_and(|(code, _)| code == 200);
+    if history::scrub(name, value) {
         println!("Took the value out of your shell's history file.");
     }
     if std::io::stdout().is_terminal() {

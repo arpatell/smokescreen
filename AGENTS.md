@@ -26,7 +26,7 @@ Smokescreen (`smk`) lets the user's programs and agents (you) use API keys by **
 When the user wants to use a service and hasn't added its key, set the key up with its site and let them add the value:
 
 1. Find the API's host in the service's official docs (for example `mainnet.helius-rpc.com`, `api.openai.com`). Use the host programs actually call, not the docs or dashboard site.
-2. Run `smk reserve NAME "host"`, for example `smk reserve HELIUS_API_KEY "mainnet.helius-rpc.com"`. A full URL works too (only its host is kept), and so does `*.example.com`. A key used on several hosts takes them all: `smk reserve HELIUS_API_KEY "mainnet.helius-rpc.com" "devnet.helius-rpc.com"`. Add `--dry-run` to check a command without changing anything. Use the name the service's docs or SDK expect. Running it again changes the sites, as long as no value has been added yet.
+2. Run `smk reserve NAME "host"`, for example `smk reserve HELIUS_API_KEY "mainnet.helius-rpc.com"`. A full URL works too (only its host is kept), and so does `*.example.com`. A key used on several hosts takes them all, in one list with commas: `smk reserve HELIUS_API_KEY "mainnet.helius-rpc.com,devnet.helius-rpc.com"`. Add `--dry-run` to check a command without changing anything. Use the name the service's docs or SDK expect. Running it again changes the sites, as long as no value has been added yet.
 3. Tell the user to paste the key in their own terminal: `smk NAME "their-key"`. It shows them the site and asks y/N before saving. Never ask them to paste it to you.
 4. `smk list` shows `NO VALUE` until they have. Once it has a value, you can't change its site; only the user can, in the window (`smk sites NAME`).
 
@@ -40,7 +40,7 @@ When the user wants to use a service and hasn't added its key, set the key up wi
 - If a request fails with an auth error, check `smk status`: after a login the safe waits for the user's passphrase in the window, or it may be stopped (`smk start`).
 - A key is only added in `Authorization`, `X-Api-Key`-style headers (`Api-Key`, `X-<Vendor>-Api-Key`, `X-<Vendor>-Token`) or key URL parameters (`key`, `api-key`, `api_key`, `token`, `access_token`). Other headers get the placeholder as is.
 - A 502 saying the site "sent a compressed reply" means the site ignored smk's request for an uncompressed one. Nothing to fix on your side; tell the user.
-- Values must be 8+ characters, and a wildcard site may not cover a public suffix (`*.github.io`, `*.co.uk`): name the exact host.
+- A value under 8 characters is saved but never sent to a site (programs can't use it). A wildcard site may not cover a public suffix (`*.github.io`, `*.co.uk`): name the exact host.
 - Use Python, Node or curl for requests that need a key. PowerShell's `Invoke-WebRequest`/`Invoke-RestMethod` and other .NET programs only trust the Windows certificate store, which smk doesn't use, so they never get the key.
 - If a program fails with a certificate error, it doesn't read smk's settings (`SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`, `CURL_HOME`). Point it at the file in `SSL_CERT_FILE`.
 

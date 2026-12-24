@@ -94,12 +94,12 @@ Never ask me for a key's value or look for one. More: smk --help
 
 | Command | What it does |
 |---|---|
-| `smk NAME "value" "site"` | Add a key, sent only to that site. More sites: `"site1" "site2"` or `"site1,site2"`; `*.example.com` covers its subdomains. Well-known names (OpenAI, Anthropic, Gemini, GitHub, Stripe and about 20 more) need no site. |
+| `smk NAME "value" "site"` | Add a key, sent only to that site. Either order works. Several sites go in one list with commas: `"site1,site2"`; `*.example.com` covers its subdomains. Well-known names (OpenAI, Anthropic, Gemini, GitHub, Stripe and about 20 more) need no site. |
 | `smk NAME - "site" < file` | The same, with the value read from stdin. |
 | `smk NAME "site"` | Set up a key's site (or sites) now, its value later. Agents can do this. Until it has a value, running it again changes the sites. |
 | `smk NAME "value"` | Add the value of a key set up that way. Shows its site and asks y/N first. |
-| `smk reserve NAME SITE...` | Only the site, spelled out: refuses anything that isn't a site, so it's a safe command to allow an agent. |
-| `smk set NAME VALUE [SITE...]` | Only the value, spelled out: never takes it for a site. |
+| `smk reserve NAME "site"` | Only the site, spelled out: refuses anything that isn't a site, so it's a safe command to allow an agent. |
+| `smk set NAME "value" ["site"]` | Only the value, spelled out: never takes it for a site. |
 | `smk list [--json]` | Names, sites and dates. Never values. |
 | `smk import FILE...` | Add every key from dotenv files. |
 | `smk import --find [DIR]` | Find every dotenv file under DIR (skipping `node_modules`, `.git`, build folders and templates like `.env.example`) and add their keys. |
@@ -153,7 +153,7 @@ Tested on Windows. macOS and Linux have most of these protections written but un
 | smuggle a second request past the safe, so the key lands in data the site stores (CWE-444) | requests on a key's connection are parsed strictly; two lengths, stray line breaks, folded or malformed headers and odd encodings close the connection |
 | make a site echo the key back | echoes are masked before the program sees them: as is, JSON-escaped, percent-encoded or base64, even when split across chunks, reads or WebSocket frames. Compressed replies can't be checked, so they are refused (502) |
 | guess a key a character at a time by watching for the masking's pause | after 3 such pauses that key is no longer sent until you type your passphrase again |
-| add a junk key that garbles replies, like a one-character value | values must be 8+ characters |
+| add a junk key that garbles replies, like a one-character value | values under 8 characters are kept, but never sent or masked |
 | bind a key to `*.github.io` or `*.co.uk` (anyone's site) | refused: wildcards over public suffixes ([Public Suffix List](https://publicsuffix.org)) |
 | crash the safe to get a dump of its memory | a crash ends it at once, without a crash dump or error report |
 | `smk get`, `smk reveal` | no command prints a value; reveal opens the window and needs your passphrase |

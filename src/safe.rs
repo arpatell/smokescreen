@@ -177,9 +177,8 @@ impl Safe {
                 let keys: Vec<Key> = u
                     .keys
                     .iter()
-                    // A value shorter than smk now allows (from an older
-                    // vault) is not sent: its echoes could not be masked
-                    // reliably. Rotate it to use it again.
+                    // A short value is kept but not sent: its echoes could
+                    // not be masked reliably.
                     .filter(|(n, (v, hosts))| {
                         !st.suspended.contains(*n)
                             && v.chars().count() >= vault::MIN_VALUE
@@ -1223,7 +1222,7 @@ fn route(safe: &Arc<Safe>, method: &str, path: &str, body: &Value) -> (u16, Valu
         }
         // Typed as a command's argument: keep it out of the shells' history.
         ("POST", "/smk/forget") => {
-            crate::history::keep_out(&s("value"));
+            crate::history::keep_out(&s("name"), &s("value"));
             (200, json!({}))
         }
         ("POST", "/smk/stop") => (200, json!({ "stopping": true })),

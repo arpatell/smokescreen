@@ -35,11 +35,17 @@ fn files() -> Vec<PathBuf> {
     files
 }
 
-/// `text` without the lines holding `value`, or None if there are none. On
-/// bytes: zsh's history isn't UTF-8.
-fn without(text: &[u8], value: &[u8]) -> Option<Vec<u8>> {
-    let holds = |l: &[u8]| l.windows(value.len()).any(|w| w == value);
-    if value.is_empty() || !holds(text) {
+/// `text` without the lines holding the value of key `name`, or None if there
+/// are none. A short value could be part of any line, so for those the line
+/// must name the key too. On bytes: zsh's history isn't UTF-8.
+fn without(text: &[u8], name: &str, value: &str) -> Option<Vec<u8>> {
+    if value.is_empty() {
+        return None;
+    }
+    let has = |l: &[u8], s: &str| l.windows(s.len().max(1)).any(|w| w == s.as_bytes());
+    let short = value.chars().count() < vault::MIN_VALUE;
+    let holds = |l: &[u8]| has(l, value) && (!short || has(l, name));
+    if !text.split(|b| *b == b'\n').any(holds) {
         return None;
     }
     Some(
@@ -51,27 +57,32 @@ fn without(text: &[u8], value: &[u8]) -> Option<Vec<u8>> {
     )
 }
 
-fn scrub_file(path: &Path, value: &str) -> bool {
+fn scrub_file(path: &Path, name: &str, value: &str) -> bool {
     std::fs::read(path)
         .ok()
-        .and_then(|text| without(&text, value.as_bytes()))
+        .and_then(|text| without(&text, name, value))
         .is_some_and(|kept| vault::write_atomic(path, &kept).is_ok())
 }
 
-/// Remove every line holding `value` from the history files. Whether any had one.
-pub fn scrub(value: &str) -> bool {
-    let changed = files().iter().filter(|f| scrub_file(f, value)).count();
+/// Remove the lines holding the value of key `name` from the history files.
+/// Whether any had one.
+pub fn scrub(name: &str, value: &str) -> bool {
+    let changed = files()
+        .iter()
+        .filter(|f| scrub_file(f, name, value))
+        .count();
     changed > 0
 }
 
-/// Values typed in a terminal since the safe started.
-static TYPED: Mutex<Vec<Zeroizing<String>>> = Mutex::new(Vec::new());
+/// Names and values typed in a terminal since the safe started.
+static TYPED: Mutex<Vec<(String, Zeroizing<String>)>> = Mutex::new(Vec::new());
 
-/// Keep `value` out of the history files for as long as the safe runs.
-pub fn keep_out(value: &str) {
+/// Keep the value of key `name` out of the history files for as long as the
+/// safe runs.
+pub fn keep_out(name: &str, value: &str) {
     let mut typed = TYPED.lock().unwrap();
-    if value.len() >= vault::MIN_VALUE && !typed.iter().any(|t| t.as_str() == value) {
-        typed.push(Zeroizing::new(value.to_string()));
+    if !typed.iter().any(|(n, v)| n == name && v.as_str() == value) {
+        typed.push((name.to_string(), Zeroizing::new(value.to_string())));
     }
 }
 
@@ -95,8 +106,8 @@ pub fn watch() {
             if seen.get(&f) == Some(&at) {
                 continue;
             }
-            for v in &typed {
-                scrub_file(&f, v);
+            for (n, v) in &typed {
+                scrub_file(&f, n, v);
             }
             // The time from before the scrub: a write in between is seen next
             // time round.
@@ -112,10 +123,12 @@ mod tests {
     #[test]
     fn removes_only_the_lines_with_the_value() {
         assert_eq!(
-            without(b"ls\nsmk K abc-12345\ncd \xff\n", b"abc-12345").unwrap(),
+            without(b"ls\nsmk K abc-12345\ncd \xff\n", "K", "abc-12345").unwrap(),
             b"ls\ncd \xff\n"
         );
-        assert_eq!(without(b"ls\n", b"abc-12345"), None);
-        assert_eq!(without(b"ls\n", b""), None);
+        assert_eq!(without(b"ls\n", "K", "abc-12345"), None);
+        assert_eq!(without(b"ls\n", "K", ""), None);
+        // A short value: only the line that names its key.
+        assert_eq!(without(b"ls\nsmk PIN l\n", "PIN", "l").unwrap(), b"ls\n");
     }
 }
