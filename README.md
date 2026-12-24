@@ -6,7 +6,45 @@
 
 **API keys your AI agents can use, but never read.**
 
+## Quickstart
+
+You give smk a key once. Programs and agents only ever see its name, `smk:NAME`. When one sends that to the key's own site, smk swaps in the real key on the way out.
+
+**1. Install**, then choose a passphrase in the window that opens.
+
+Windows (PowerShell):
+
+```powershell
+irm https://raw.githubusercontent.com/arpatell/smokescreen/main/install.ps1 | iex
+```
+
+macOS / Linux:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/arpatell/smokescreen/main/install.sh | sh
+```
+
+**2. Tell your AI agents about it**, once, in a new terminal:
+
+```sh
+smk agents
+```
+
+**3. Add a key.** Ask your agent to *"add Helius to smk"*. It sets up the name and site, then you paste the key:
+
+```sh
+smk HELIUS_API_KEY "your-key"
+```
+
+Or do it all yourself: `smk HELIUS_API_KEY "your-key" "mainnet.helius-rpc.com"`
+
+**4. Use it.** Run your programs as usual: they read `HELIUS_API_KEY` like any environment variable. In a config file or command, write `smk:HELIUS_API_KEY` where the key would go.
+
+`smk list` shows your keys and their sites. `smk ui` opens the window, where you can see, change or delete a key with your passphrase.
+
 ![The Smokescreen window: key names, their sites and dates; values are never shown unless you reveal one with your passphrase](assets/screenshot.png)
+
+## In more detail
 
 `smk` is one small program for people who work alongside AI coding agents (Claude Code, Codex, Cursor and friends). You add a key once. From then on every program on your computer, and every agent, can *use* it by name. None of them ever sees the value.
 
@@ -78,7 +116,7 @@ Nothing asks you to approve them: smk doesn't put them in your operating system'
 
 Then open a new terminal so programs pick up the settings. A terminal app that was already open (Windows Terminal is an exception) may need restarting first, because new tabs copy the app's old environment.
 
-Run the same line again to update; your vault is kept. Options, as environment variables: `SMK_VERSION=v0.1.0` (a specific release), `SMK_INSTALL_DIR` (another folder), `SMK_FROM=path/to/smk` (install a binary you already have, for example one built with `cargo build --release`).
+Run the same line again to update; your vault is kept. Options, as environment variables: `SMK_VERSION=v1.0.0` (a specific release), `SMK_INSTALL_DIR` (another folder), `SMK_FROM=path/to/smk` (install a binary you already have, for example one built with `cargo build --release`).
 
 **Using an AI agent?** Paste this repo's link and say "install smokescreen". Agent instructions are in [AGENTS.md](AGENTS.md).
 
