@@ -3,4 +3,4 @@
 requests
 httpx
 pillow
-pywinpty
+pywinpty>=3

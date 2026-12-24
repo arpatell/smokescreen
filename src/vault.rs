@@ -18,8 +18,8 @@ pub type Result<T> = std::result::Result<T, String>;
 
 pub const FORMAT: u32 = 2;
 pub const MIN_PASSPHRASE: usize = 8;
-/// Shorter values could match ordinary text in replies (every match is
-/// masked), and are easy to guess.
+/// Shorter values can be kept but are never sent to a site: they could match
+/// ordinary text in replies (every match is masked), and are easy to guess.
 pub const MIN_VALUE: usize = 8;
 const MAX_VALUE: usize = 1 << 20;
 pub const TAMPERED: &str = "was changed outside smk";
@@ -499,11 +499,6 @@ impl Vault {
         if value.is_empty() {
             return Err(format!("{name}: the value is empty"));
         }
-        if value.chars().count() < MIN_VALUE {
-            return Err(format!(
-                "{name}: the value is shorter than {MIN_VALUE} characters"
-            ));
-        }
         if value.len() > MAX_VALUE {
             return Err(format!("{name}: the value is larger than 1 MiB"));
         }
@@ -545,11 +540,7 @@ impl Vault {
 /// end in a real top-level domain, so a value is never mistaken for a site
 /// (which would store it in plain text).
 pub fn looks_like_site(arg: &str) -> bool {
-    // Keys mix cases and use `_ = +`; site names as people type them don't.
-    if !arg
-        .chars()
-        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "-.*:/".contains(c))
-    {
+    if !site_shaped(arg) {
         return false;
     }
     let Ok(h) = normalize_host(arg) else {
@@ -558,6 +549,21 @@ pub fn looks_like_site(arg: &str) -> bool {
     let bare = h.strip_prefix("*.").unwrap_or(&h);
     bare.split('.').all(|l| l.len() <= 63)
         && psl::suffix(bare.as_bytes()).is_some_and(|s| s.is_known())
+}
+
+/// Whether an argument is written like a site, even one no public suffix
+/// covers (`api.corp.internal`). A token such as a JWT isn't.
+pub fn site_shaped(arg: &str) -> bool {
+    // Keys mix cases and use `_ = +`; site names as people type them don't.
+    // The path of a URL can hold anything: only its host counts.
+    let host = match arg.split_once("://") {
+        Some(("https" | "http", rest)) => rest.split('/').next().unwrap_or(""),
+        _ => arg,
+    };
+    host.contains('.')
+        && host
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "-.*:/".contains(c))
 }
 
 pub fn bad_name(name: &str) -> String {
@@ -745,6 +751,7 @@ mod tests {
             "api.example.com",
             "mainnet.helius-rpc.com",
             "https://api.openai.com/v1",
+            "https://api.example.com/V1/Some_Path?x=1",
             "*.example.co.uk",
             "example.io",
         ] {
@@ -781,13 +788,15 @@ mod tests {
     }
 
     #[test]
-    fn values_have_a_minimum_length() {
+    fn values_can_have_any_length() {
         let pass = SecretString::from("correct horse".to_string());
-        let (mut vault, _) = Vault::create(&pass).unwrap();
+        let (mut vault, id) = Vault::create(&pass).unwrap();
         let site = ["api.example.com".to_string()];
-        assert!(vault.put("K", "\"", &site).is_err());
-        assert!(vault.put("K", "1234567", &site).is_err());
-        assert!(vault.put("K", "12345678", &site).is_ok());
+        for value in ["1", "a short message", "12345678"] {
+            vault.put("K", value, &site).unwrap();
+            assert_eq!(*vault.open(&id, "K").unwrap().value, value);
+        }
+        assert!(vault.put("K", "", &site).is_err());
     }
 
     #[test]

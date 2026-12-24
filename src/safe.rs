@@ -177,9 +177,8 @@ impl Safe {
                 let keys: Vec<Key> = u
                     .keys
                     .iter()
-                    // A value shorter than smk now allows (from an older
-                    // vault) is not sent: its echoes could not be masked
-                    // reliably. Rotate it to use it again.
+                    // A short value is kept but not sent: its echoes could
+                    // not be masked reliably.
                     .filter(|(n, (v, hosts))| {
                         !st.suspended.contains(*n)
                             && v.chars().count() >= vault::MIN_VALUE
@@ -1221,6 +1220,11 @@ fn route(safe: &Arc<Safe>, method: &str, path: &str, body: &Value) -> (u16, Valu
             safe.notify(UiEvent::Open { action, name });
             (200, json!({ "opened": true }))
         }
+        // Typed as a command's argument: keep it out of the shells' history.
+        ("POST", "/smk/forget") => {
+            crate::history::keep_out(&s("name"), &s("value"));
+            (200, json!({}))
+        }
         ("POST", "/smk/stop") => (200, json!({ "stopping": true })),
         _ => err_json(404, "no such endpoint. The safe never hands out values."),
     }
@@ -1239,6 +1243,7 @@ pub fn run() -> Result<()> {
     }
     let s2 = safe.clone();
     std::thread::spawn(move || proxy::serve(s2, listener));
+    std::thread::spawn(crate::history::watch);
     crate::window::run(safe)
 }
 

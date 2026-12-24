@@ -73,8 +73,6 @@ check('name differing only in case refused', code != 0 and 'case' in err, err)
 for bad in ['PATH', 'HTTPS_PROXY', 'path', 'SMOKESCREEN_HOME', 'NODE_OPTIONS']:
     code, out, err = s.run(bad, 'x')
     check(f'system name {bad} refused', code != 0 and 'system' in err, err)
-code, out, err = s.run('SHORT_KEY', '1234567', 'httpbin.org')
-check('value shorter than 8 characters refused', code != 0 and 'shorter than 8' in err and 'SHORT_KEY' not in s.run('list')[1], out + err)
 for wild in ['*.github.io', '*.co.uk', '*.vercel.app']:
     code, out, err = s.run('WILD_KEY', 'wild-dummy-value', wild)
     check(f'wildcard over a public suffix refused ({wild})', code != 0 and 'anybody' in err and 'WILD_KEY' not in s.run('list')[1], out + err)
@@ -311,8 +309,7 @@ vp.write_text(json.dumps(v))
 
 # ---- 10. several sites per key (last: these keys would shift the window's
 # rows and bind postman-echo.com for the checks above) -------------------
-for label, args in [('separate arguments', ('httpbin.org', 'postman-echo.com')),
-                    ('commas', ('httpbin.org,postman-echo.com',)),
+for label, args in [('commas', ('httpbin.org,postman-echo.com',)),
                     ('commas and spaces', ('postman-echo.com, httpbin.org',))]:
     code, out, err = s.run('MULTI_KEY', *args)
     lst = {k['name']: k for k in json.loads(s.run('list', '--json')[1])}
@@ -324,12 +321,93 @@ lst = {k['name']: k for k in json.loads(s.run('list', '--json')[1])}
 check('site-only: a well-known name given only sites is not given them as its value',
       code == 0 and lst.get('MISTRAL_API_KEY', {}).get('pending') is True, (out + err, lst.get('MISTRAL_API_KEY')))
 VALUES['MULTI2_KEY'] = 'multi-dummy-value-7'
-code, out, err = s.run('MULTI2_KEY', VALUES['MULTI2_KEY'], 'httpbin.org', 'postman-echo.com')
+code, out, err = s.run('MULTI2_KEY', VALUES['MULTI2_KEY'], 'httpbin.org,postman-echo.com')
 lst = {k['name']: k for k in json.loads(s.run('list', '--json')[1])}
 check('a value with several sites keeps them all', code == 0 and lst.get('MULTI2_KEY', {}).get('sites') == ['httpbin.org', 'postman-echo.com'], (out + err, lst.get('MULTI2_KEY')))
 for host in ('httpbin.org', 'postman-echo.com'):
     r = client('echo', host, 'MULTI2_KEY')
     check(f'...and the key reaches each of them ({host}, echo masked)', r.get('auth') == 'Bearer ' + '*' * len(VALUES['MULTI2_KEY']), r)
+
+# ---- 11. commands that say which one is meant, --help and --dry-run --------
+def keys():
+    return {k['name']: k for k in json.loads(s.run('list', '--json')[1])}
+
+before = vp.read_text()
+for args, want in [(('reserve', 'DRY_KEY', 'https://mcp.example.com/Mcp'), 'mcp.example.com'),
+                   (('DRY_KEY', '*.example.com,api.example.org'), '*.example.com, api.example.org'),
+                   (('set', 'DRY_KEY', 'dry-dummy-value', 'api.example.com'), 'api.example.com')]:
+    code, out, err = s.run(*args, '--dry-run')
+    check(f'--dry-run shows the outcome ({args[0]})', code == 0 and out.startswith('Would') and want in out and 'dry-dummy' not in out, out + err)
+code, out, err = s.run('reserve', 'BEARER_KEY', 'example.com', '--dry-run')
+check('--dry-run reports what would be refused', code != 0 and 'needs your approval' in err, out + err)
+check('--dry-run changed nothing', vp.read_text() == before)
+for cmd in ['reserve', 'set', 'list', 'import', 'reveal', 'rotate', 'sites', 'rm', 'ui', 'status', 'start', 'stop', 'agents', 'uninstall']:
+    code, out, err = s.run(cmd, '--help')
+    check(f'`smk {cmd} --help` explains it and does nothing', code == 0 and out.startswith('smk ') and cmd in out.splitlines()[0] and s.status() is not None, out + err)
+check('...nothing changed', vp.read_text() == before)
+code, out, err = s.run('reserve', 'RES_KEY', 'https://httpbin.org/Some/Path')
+check('reserve sets up the site only', code == 0 and keys().get('RES_KEY', {}).get('sites') == ['httpbin.org'] and keys()['RES_KEY']['pending'] is True, out + err)
+for v_ in ['sk-dummy-not-a-site', 'eyJhbGciOi.eyJzdWIiOi.SflKxwRJSM']:
+    code, out, err = s.run('reserve', 'RES2_KEY', v_)
+    check('reserve refuses a value, without repeating or storing it', code != 0 and v_ not in out + err and v_.lower() not in vp.read_text().lower() and 'RES2_KEY' not in keys(), out + err)
+VALUES['RES_KEY'] = 'dummy-value.example.com'   # looks like a site
+code, out, err = s.run('set', 'RES_KEY', VALUES['RES_KEY'])
+check('set takes the value as a value even if it looks like a site', code == 0 and keys()['RES_KEY']['pending'] is False and keys()['RES_KEY']['sites'] == ['httpbin.org'], out + err)
+code, out, err = s.run('SHORT_KEY', '1', 'httpbin.org')
+check('a short value is saved, and says programs cannot use it', code == 0 and "can't use it" in out and keys().get('SHORT_KEY', {}).get('pending') is False, out + err)
+r = client('echo', 'httpbin.org', 'SHORT_KEY')
+check('...it is never sent, and does not garble replies', r.get('auth') == 'Bearer smk:SHORT_KEY', r)
+lst = keys()
+for args in [('TWO_KEY', 'hi.com', 'bruh.com'), ('reserve', 'TWO_KEY', 'hi.com', 'bruh.com')]:
+    code, out, err = s.run(*args)
+    check(f'two sites in two arguments are refused, pointing to commas ({len(args)} arguments)', code != 0 and '"hi.com,bruh.com"' in err and keys() == lst, out + err)
+for label, args in [('the site first', ('httpbin.org,postman-echo.com', 'order-dummy-value')), ('a JWT as the value', ('httpbin.org', 'eyJhbGciOi.eyJzdWIiOi.SflKxwRJSM'))]:
+    code, out, err = s.run('ORDER_KEY' + str(len(label)), *args)
+    k = keys().get('ORDER_KEY' + str(len(label)), {})
+    check(f'value and site work in either order ({label})', code == 0 and k.get('pending') is False and k.get('sites') == args[0].split(','), (out + err, k))
+lst = keys()
+for args in [('api.corp.internal', 'eyJhbGciOi.eyJzdWIiOi.SflKxwRJSM'), ('httpbin.org', 'abc.def-dummy'), ('one-dummy-value', 'httpbin.org', 'postman-echo.com')]:
+    code, out, err = s.run('UNCLEAR_KEY', *args)
+    check(f'unclear or too many arguments save nothing and repeat no value ({args[0]})', code != 0 and keys() == lst and args[1] not in out + err, out + err)
+code, out, err = s.run('set', 'RES_KEY', 'another-dummy-value')
+check('set cannot replace a value', code != 0 and 'rotate' in err, out + err)
+
+# smk agents: a note in the global rules of the agents that are here (in a
+# throwaway home), and only there.
+ahome = SCR / 't' / 'func-agents'
+import shutil; shutil.rmtree(ahome, ignore_errors=True)
+(ahome / '.claude').mkdir(parents=True); (ahome / '.codex').mkdir()
+rules = ahome / '.claude' / 'CLAUDE.md'; mine = b'# Mine\r\n\r\nBe brief.\r\n'; rules.write_bytes(mine)
+genv = {k: v for k, v in s.env.items() if k.upper() not in ('CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'COPILOT_HOME')}
+genv['USERPROFILE'] = str(ahome)
+code, out, err = s.run('agents', '--dry-run', env=genv)
+check('smk agents --dry-run shows the note, changes nothing', code == 0 and 'smk reserve NAME' in out and rules.read_bytes() == mine and not (ahome / '.codex' / 'AGENTS.md').exists(), out + err)
+code, out, err = s.run('agents', env=genv)
+both = [rules.read_text(encoding='utf-8'), (ahome / '.codex' / 'AGENTS.md').read_text(encoding='utf-8')]
+check('smk agents adds the note, with where smk is', code == 0 and all('smk list' in t and str(E2E) in t for t in both) and rules.read_bytes().startswith(mine), out + err)
+check('...and makes no folder for an agent that is not here', not (ahome / '.gemini').exists() and not (ahome / '.copilot').exists(), out)
+first = rules.read_bytes()
+code, out, err = s.run('agents', env=genv)
+check('...running it again changes nothing', code == 0 and 'already knows' in out and rules.read_bytes() == first, out + err)
+code, out, err = s.run('agents', '--remove', env=genv)
+check('smk agents --remove leaves your rules as they were', code == 0 and rules.read_bytes() == mine, out + err)
+
+# A sandboxed agent can reach the safe but not the smk folder: the terminal
+# commands get everything from the safe. (Here: a folder with no vault in it.)
+away = SCR / 't' / 'func-away'; away.mkdir(exist_ok=True)
+aenv = dict(s.env, SMOKESCREEN_HOME=str(away))
+code, out, err = s.run('list', env=aenv)
+check('list works without reading the vault file', code == 0 and 'BEARER_KEY' in out, out + err)
+code, out, err = s.run('reserve', 'AWAY_KEY', 'example.com', env=aenv)
+check('reserve works without reading the vault file', code == 0 and 'AWAY_KEY' in keys(), out + err)
+code, out, err = s.run('status', env=aenv)
+check('status counts the keys without reading the vault file', f'{len(keys())} keys' in out, out + err)
+denied = away / 'vault.json'; denied.write_text('{}')
+me = subprocess.run(['whoami'], capture_output=True, text=True).stdout.strip()
+subprocess.run(['icacls', str(denied), '/deny', f'{me}:(R)'], capture_output=True)
+code, out, err = s.run('list', env=dict(aenv, SMOKESCREEN_PORT='47999'))
+subprocess.run(['icacls', str(denied), '/remove:d', me], capture_output=True)
+check('with neither the safe nor the file, list says what to allow', code != 0 and 'sandbox' in err and '127.0.0.1:47999' in err, out + err)
 
 s.kill()
 ok = summary()

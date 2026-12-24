@@ -1,4 +1,6 @@
+mod agents;
 mod dotenv;
+mod history;
 mod platform;
 mod proxy;
 mod safe;
@@ -37,10 +39,30 @@ fn dispatch(args: Vec<String>) -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     };
     let rest = &args[1..];
+    if rest.iter().any(|a| a == "--help" || a == "-h")
+        && let Some(text) = help_for(first)
+    {
+        print!("{text}");
+        return Ok(ExitCode::SUCCESS);
+    }
     match first {
-        "help" | "-h" | "--help" => print!("{}", help()),
+        "help" | "-h" | "--help" => match rest.first() {
+            Some(c) => print!("{}", help_for(c).unwrap_or_else(help)),
+            None => print!("{}", help()),
+        },
         "version" | "-V" | "--version" => println!("smk {}", safe::VERSION),
         "list" | "ls" => list(rest)?,
+        "reserve" | "set" => {
+            let Some((name, rest)) = rest.split_first() else {
+                return Err(format!("usage: {}", help_for(first).unwrap_or_default()));
+            };
+            let given = if first == "set" {
+                Given::Value
+            } else {
+                Given::Sites
+            };
+            add(name, rest, given)?
+        }
         "import" => import(rest)?,
         "reveal" | "rotate" | "sites" | "rm" | "delete" => open_action(first, rest)?,
         "ui" | "open" => {
@@ -65,6 +87,13 @@ fn dispatch(args: Vec<String>) -> Result<ExitCode> {
             no_args(rest)?;
             stop()?;
         }
+        "agents" => {
+            if let Some(bad) = rest.iter().find(|a| *a != "--remove" && *a != "--dry-run") {
+                return Err(format!("unexpected `{bad}`. usage: smk agents [--remove]"));
+            }
+            let has = |f: &str| rest.iter().any(|a| a == f);
+            agents::run(has("--remove"), has("--dry-run"))?;
+        }
         "uninstall" => uninstall(rest)?,
         // Internal, run by the install scripts and the startup entries.
         "__setup" => setup(rest)?,
@@ -82,7 +111,7 @@ fn dispatch(args: Vec<String>) -> Result<ExitCode> {
         "get" | "show" | "cat" | "print" | "value" | "export" | "env" | "run" => {
             return Err(NO_VALUES.into());
         }
-        name if vault::valid_name(name) => add(name, rest)?,
+        name if vault::valid_name(name) => add(name, rest, Given::Either)?,
         other => return Err(format!("unknown command `{other}`. See: smk help")),
     }
     Ok(ExitCode::SUCCESS)
@@ -107,6 +136,12 @@ fn help() -> String {
       --dry-run               show what would be added
       --clear                 then replace each value in the file with smk:NAME
 
+  For scripts and agents, saying which one is meant:
+  smk reserve NAME \"site\"      a key's site only, never a value
+  smk set NAME \"value\" [\"site\"]
+                              a key's value, even if it looks like a site
+      --dry-run               check any of these without changing anything
+
   These open the Smokescreen window and need your passphrase there:
   smk reveal NAME             show a value
   smk rotate NAME             replace a value
@@ -115,13 +150,62 @@ fn help() -> String {
   smk ui                      open the window
 
   smk status | start | stop   the safe (the background process holding keys)
+  smk agents                  tell your AI agents about smk: adds a short note to
+                              their global rules (--remove takes it out)
   smk uninstall               remove smk's startup entry and global settings
+  smk COMMAND --help          more about one command
 
-Programs see NAME=smk:NAME. When one sends that placeholder over HTTPS to
-the key's site, the safe swaps in the real key on the way out.
-",
+{SITES}
+{USING}",
         safe::VERSION
     )
+}
+
+const SITES: &str = "\
+Sites: a host (api.example.com), a full URL (https://api.example.com/v1, only
+its host is kept) or *.example.com for every subdomain. Several go in
+one list with commas: \"a.com,b.com\". Example:
+  smk reserve ACME_API_KEY \"https://mcp.acme.com/mcp\"
+";
+
+const USING: &str = "\
+Using a key: programs see NAME=smk:NAME. When one sends that placeholder over
+HTTPS to the key's site, the safe swaps in the real key on the way out. Write
+it wherever the key would go, also in a config file:
+  curl -H \"Authorization: Bearer smk:ACME_API_KEY\" https://api.acme.com/v1/me
+  {\"headers\": {\"Authorization\": \"Bearer smk:ACME_API_KEY\"}}
+Works in auth headers (Authorization, X-Api-Key, X-<Vendor>-Token...) and key
+URL parameters (?api-key=, ?api_key=, ?key=, ?token=), in programs that use
+HTTPS_PROXY.
+";
+
+/// `smk COMMAND --help`. None for a command without help of its own.
+fn help_for(command: &str) -> Option<String> {
+    let text = match command {
+        "reserve" => format!(
+            "smk reserve NAME \"site\" [--dry-run]\n\nSet up a key with only its site; its value is added later with\n`smk NAME \"value\"`. Never takes a value: anything that isn't a site is refused.\nRun it again to change the site, until the key has a value.\n\n{SITES}"
+        ),
+        "set" => format!(
+            "smk set NAME \"value\" [\"site\"] [--dry-run]\nsmk set NAME - [\"site\"] < file\n\nAdd a key's value. Same as `smk NAME \"value\"`, but the value is never taken for a\nsite. The site can be left out if the key already has one (smk reserve) or has\na known name like OPENAI_API_KEY.\n\n{SITES}"
+        ),
+        "list" | "ls" => "smk list [--json]\n\nNames, sites and dates, never values. NO VALUE: set up with its site, waiting\nfor its value. --json: [{\"name\", \"sites\", \"updated\", \"pending\", \"tampered\"}]\n".into(),
+        "import" => "smk import FILE... [NAME=site...] [--dry-run] [--clear]\nsmk import --find [DIR] [NAME=site...] [--dry-run] [--clear]\n\nAdd every key from dotenv files. Keys already in the vault are left alone.\n  NAME=site   the site for a name smk doesn't know\n  --find      search DIR (default: here) for dotenv files\n  --dry-run   show what would be added, change nothing\n  --clear     then replace each added value in the file with smk:NAME\n".into(),
+        "reveal" => "smk reveal NAME\n\nOpens the Smokescreen window, which shows the value after your passphrase.\n".into(),
+        "rotate" => "smk rotate NAME\n\nOpens the Smokescreen window to replace the value, after your passphrase.\n".into(),
+        "sites" => "smk sites NAME\n\nOpens the Smokescreen window to change where a key may be sent, after your\npassphrase. For a key without a value yet, use: smk reserve NAME \"site\"\n".into(),
+        "rm" | "delete" => "smk rm NAME\n\nOpens the Smokescreen window to delete a key, after your passphrase.\n".into(),
+        "ui" | "open" => "smk ui\n\nOpens the Smokescreen window.\n".into(),
+        "status" => "smk status\n\nShows the vault, the safe, and whether this terminal uses smk.\n".into(),
+        "start" | "stop" => "smk start | stop\n\nStart or stop the safe. While it is stopped, programs can't use keys.\n".into(),
+        "agents" => "smk agents [--remove] [--dry-run]\n\nTells the AI agents on this computer that smk exists, so \"add X to smk\" works in\nany project: adds a short note to the global rules of Claude Code, Codex, Gemini\nCLI and Copilot CLI (the ones you have). Run it again to update the note.\n  --remove    take the note out again\n  --dry-run   show the note and the files, change nothing\n".into(),
+        "uninstall" => "smk uninstall\n\nRemoves smk's startup entry, PATH entry, global settings and the note from\n`smk agents`. Keeps your vault.\n".into(),
+        "help" | "-h" | "--help" | "version" | "-V" | "--version" => help(),
+        name if vault::valid_name(name) && !name.starts_with("__") => format!(
+            "smk NAME \"value\" \"site\"      add a key (in either order)\nsmk NAME \"site\"              its site now, its value later\nsmk NAME \"value\"             the value of a key set up that way\nsmk NAME - [\"site\"] < file   the value from stdin\n  --dry-run   check it, change nothing\n\nTo say which one is meant: smk reserve NAME \"site\", smk set NAME \"value\"\n\n{SITES}\n{USING}"
+        ),
+        _ => return None,
+    };
+    Some(text)
 }
 
 fn no_args(rest: &[String]) -> Result<()> {
@@ -208,8 +292,7 @@ fn open_window(action: &str, name: &str) -> Result<()> {
 /// Before adding anything there must be a vault. Creating one needs a
 /// passphrase, which is only ever typed into the Smokescreen window.
 fn need_vault() -> Result<()> {
-    ensure_running()?;
-    if Vault::exists() {
+    if ensure_running()?["vault"].as_bool() == Some(true) {
         return Ok(());
     }
     open_window("", "")?;
@@ -234,41 +317,72 @@ fn read_value() -> Result<String> {
     Ok(buf)
 }
 
-/// `smk NAME "value" ["site"...]`, `smk NAME "site"` (set up a key's site
+/// What the arguments after a key's name are.
+#[derive(PartialEq, Clone, Copy)]
+enum Given {
+    /// `smk NAME ...`: a value, unless every argument is a site.
+    Either,
+    /// `smk reserve NAME ...`
+    Sites,
+    /// `smk set NAME ...`
+    Value,
+}
+
+/// `smk NAME "value" "site"`, `smk NAME "site"` (set up a key's site
 /// now, its value later) and `smk NAME "value"` (fill in that value, or a
 /// well-known name whose site smk knows).
-fn add(name: &str, rest: &[String]) -> Result<()> {
+fn add(name: &str, rest: &[String], given: Given) -> Result<()> {
+    if !vault::valid_name(name) {
+        return Err(vault::bad_name(name));
+    }
     if vault::reserved(name) {
         return Err(format!(
             "{name} is a system or smk setting, so smk won't take it over"
         ));
     }
-    let usage = || {
-        format!(
+    let usage = || match given {
+        Given::Sites => format!("usage: smk reserve {name} \"api.example.com\""),
+        Given::Value => format!("usage: smk set {name} \"value\" \"site\""),
+        Given::Either => format!(
             "usage: smk {name} \"value\" \"site\"   (or the site now and the value later: smk {name} \"site\", then smk {name} \"value\")"
-        )
+        ),
     };
-    let Some((first, rest)) = rest.split_first() else {
-        return Err(usage());
-    };
-    if let Some(bad) = rest.iter().chain([first]).find(|a| a.starts_with("--")) {
+    let dry_run = rest.iter().any(|a| a == "--dry-run");
+    let rest: Vec<String> = rest.iter().filter(|a| *a != "--dry-run").cloned().collect();
+    if let Some(bad) = rest.iter().find(|a| a.starts_with("--")) {
         return Err(format!("unknown option `{bad}`. {}", usage()));
     }
-    let existing = if Vault::exists() {
-        Vault::load()?.secrets.get(name).cloned()
-    } else {
-        None
-    };
-    // Only sites, no value (one or several, as separate arguments or with
-    // commas between them): set the key up without one.
-    let parts: Vec<&str> = std::iter::once(first)
-        .chain(rest)
-        .flat_map(|a| a.split([',', ' ']))
-        .filter(|p| !p.trim().is_empty())
-        .collect();
-    if first != "-" && !parts.is_empty() && parts.iter().all(|p| vault::looks_like_site(p)) {
+    let (value, site) = value_and_site(name, &rest, given, &usage())?;
+    let keys = keys()?;
+    if let Some(twin) = keys
+        .iter()
+        .filter_map(|k| k["name"].as_str())
+        .find(|k| k.eq_ignore_ascii_case(name) && *k != name)
+    {
+        return Err(format!(
+            "{twin} is already in the vault, and {name} differs only in case"
+        ));
+    }
+    let existing = keys.iter().find(|k| k["name"] == name);
+    let has_value = existing.is_some_and(|e| e["pending"].as_bool() != Some(true));
+    let given_sites = vault::normalize_hosts(&site.into_iter().collect::<Vec<_>>())?;
+    // Only a site, no value: set the key up without one.
+    let Some(typed) = value else {
+        let hosts = given_sites;
+        if has_value {
+            return Err(format!(
+                "{name} is already in the vault with a value. Changing its sites needs your approval: smk sites {name}"
+            ));
+        }
+        if dry_run {
+            println!(
+                "Would set up {name}, sent only to {}. Nothing changed.",
+                hosts.join(", ")
+            );
+            return Ok(());
+        }
         need_vault()?;
-        let (code, v) = send_values("/smk/declare", &json!({ "name": name, "hosts": parts }))?;
+        let (code, v) = send_values("/smk/declare", &json!({ "name": name, "hosts": hosts }))?;
         if code != 201 {
             return Err(v["error"]
                 .as_str()
@@ -280,46 +394,58 @@ fn add(name: &str, rest: &[String]) -> Result<()> {
             sites_of(&v)
         );
         return Ok(());
+    };
+    if has_value {
+        return Err(format!(
+            "{name} is already in the vault. Replacing it needs your approval: smk rotate {name}"
+        ));
     }
-    let mut sites = vault::normalize_hosts(rest)?;
-    match &existing {
-        Some(e) if !e.pending => {
-            return Err(format!(
-                "{name} is already in the vault. Replacing it needs your approval: smk rotate {name}"
-            ));
-        }
-        // Waiting for its value, with the sites it was set up with (maybe by
-        // an agent): show them and ask before the key goes there. The sites
-        // you confirm are sent with the value, so a change in between can't
-        // slip in.
-        Some(e) => {
-            if sites.is_empty() {
-                sites = e.hosts.clone();
-                if first != "-" && std::io::stdin().is_terminal() && !confirm(name, &sites)? {
-                    if scrub_history(first) > 0 {
-                        println!("Removed the line with its value from your shell history.");
-                    }
+    let mut sites = given_sites;
+    if sites.is_empty() {
+        match existing {
+            // Waiting for its value, with the sites it was set up with (maybe
+            // by an agent): show them and ask before the key goes there. The
+            // sites you confirm are sent with the value, so a change in
+            // between can't slip in.
+            Some(e) => {
+                sites = e["sites"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|s| s.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !dry_run
+                    && typed != "-"
+                    && std::io::stdin().is_terminal()
+                    && !confirm(name, &sites)?
+                {
+                    forget_typed(name, typed);
                     return Err(format!(
                         "nothing saved. To send {name} somewhere else: smk {name} \"value\" \"site\""
                     ));
                 }
             }
-        }
-        None => {
-            if sites.is_empty() {
-                sites = vault::default_hosts(name);
-            }
-            if sites.is_empty() {
-                return Err(format!(
-                    "{name} needs a site, where the key may be sent: smk {name} \"value\" \"api.example.com\" (or set the site first: smk {name} \"api.example.com\")"
-                ));
-            }
+            None => sites = vault::default_hosts(name),
         }
     }
-    let value = if first == "-" {
+    if sites.is_empty() {
+        return Err(format!(
+            "{name} needs a site, where the key may be sent: smk {name} \"value\" \"api.example.com\" (or set the site first: smk {name} \"api.example.com\")"
+        ));
+    }
+    if dry_run {
+        println!(
+            "Would add {name}, sent only to {}. Nothing changed.",
+            sites.join(", ")
+        );
+        return Ok(());
+    }
+    let value = if typed == "-" {
         read_value()?
     } else {
-        first.clone()
+        typed.to_string()
     };
     need_vault()?;
     if value.is_empty() {
@@ -340,11 +466,91 @@ fn add(name: &str, rest: &[String]) -> Result<()> {
             .unwrap_or("the safe refused")
             .to_string());
     }
-    println!("Added {name} (sent only to {})", sites_of(&v));
-    if first != "-" && scrub_history(&value) > 0 {
-        println!("Removed the line with its value from your shell history.");
+    if value.chars().count() < vault::MIN_VALUE {
+        println!(
+            "Saved {name}. It is under {} characters, so programs can't use it: smk can't hide something that short in a site's replies. See it in the window: smk reveal {name}",
+            vault::MIN_VALUE
+        );
+    } else {
+        println!("Added {name} (sent only to {})", sites_of(&v));
+    }
+    if typed != "-" {
+        forget_typed(name, &value);
     }
     Ok(())
+}
+
+/// Which argument is the value and which the site (or several sites, with
+/// commas between them). With both, either may come first. A value taken for a
+/// site would be stored in plain text, so anything unclear is refused, without
+/// repeating it.
+fn value_and_site<'a>(
+    name: &str,
+    args: &'a [String],
+    given: Given,
+    usage: &str,
+) -> Result<(Option<&'a str>, Option<&'a str>)> {
+    let every = |arg: &str, test: fn(&str) -> bool| {
+        let mut parts = arg.split([',', ' ']).filter(|p| !p.is_empty()).peekable();
+        parts.peek().is_some() && parts.all(test)
+    };
+    let is_site = |a: &str| every(a, vault::looks_like_site);
+    let shaped = |a: &str| every(a, vault::site_shaped);
+    let not_a_site = || {
+        format!("that isn't a site, so nothing was saved. {usage} (a host, a URL or *.example.com)")
+    };
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    if args.len() > 1 && args.iter().all(|a| is_site(a)) && given != Given::Value {
+        return Err(format!(
+            "those are all sites. For several, use one list with commas: smk {}{name} \"{}\"",
+            if given == Given::Sites {
+                "reserve "
+            } else {
+                ""
+            },
+            args.join(",")
+        ));
+    }
+    match (given, args.as_slice()) {
+        (_, []) => Err(usage.into()),
+        (Given::Sites, [a]) if is_site(a) => Ok((None, Some(a))),
+        (Given::Sites, [_]) => Err(not_a_site()),
+        (Given::Either, [a]) if is_site(a) => Ok((None, Some(a))),
+        (Given::Either | Given::Value, [a]) => Ok((Some(a), None)),
+        (Given::Either, [site, value]) if is_site(site) && !shaped(value) => {
+            Ok((Some(value), Some(site)))
+        }
+        (Given::Either, [a, b]) if is_site(a) && !is_site(b) => Err(format!(
+            "can't tell which one is the site, so nothing was saved. Say it with: smk set {name} \"value\" \"site\""
+        )),
+        (Given::Either | Given::Value, [value, site]) if shaped(site) => {
+            Ok((Some(value), Some(site)))
+        }
+        (Given::Either | Given::Value, [_, _]) => Err(not_a_site()),
+        _ => Err(format!(
+            "too many arguments. Several sites go in one list with commas: \"a.com,b.com\". {usage}"
+        )),
+    }
+}
+
+/// A value typed as an argument is in the shell's history: take it out, and
+/// have the safe keep it out (bash writes its history again when it closes).
+fn forget_typed(name: &str, value: &str) {
+    let kept_out = send_values("/smk/forget", &json!({ "name": name, "value": value }))
+        .is_ok_and(|(code, _)| code == 200);
+    if history::scrub(name, value) {
+        println!("Took the value out of your shell's history file.");
+    }
+    if std::io::stdout().is_terminal() {
+        println!(
+            "This window still shows it, and the up arrow brings it back: close it when you're done.{}",
+            if kept_out {
+                ""
+            } else {
+                " Closing it may write the value to the history file again."
+            }
+        );
+    }
 }
 
 /// Ask in the terminal whether the key may go to these sites.
@@ -373,52 +579,31 @@ fn sites_of(v: &Value) -> String {
         .unwrap_or_default()
 }
 
-/// A value typed as an argument lands in the shell's history file, where any
-/// program could read it. Remove every line holding it from the history files
-/// of PowerShell (PSReadLine), bash, zsh and fish. Returns how many files changed.
-fn scrub_history(value: &str) -> usize {
-    let home = std::path::PathBuf::from(
-        std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).unwrap_or_default(),
-    );
-    let mut dirs = vec![home.join(".local/share/powershell/PSReadLine")];
-    if let Some(appdata) = std::env::var_os("APPDATA") {
-        dirs.push(
-            std::path::PathBuf::from(appdata).join("Microsoft/Windows/PowerShell/PSReadLine"),
-        );
+/// Every key's name, sites, date and state, as the safe reports them. A
+/// sandboxed agent may reach the safe but not the vault file, so the file is
+/// only read when the safe isn't there.
+fn keys() -> Result<Vec<Value>> {
+    if let Ok((200, v)) = call("GET", "/smk/list", None)
+        && let Some(keys) = v["keys"].as_array()
+    {
+        return Ok(keys.clone());
     }
-    let mut files: Vec<std::path::PathBuf> = dirs
-        .iter()
-        .filter_map(|d| std::fs::read_dir(d).ok())
-        .flat_map(|e| e.flatten().map(|e| e.path()))
-        .filter(|p| p.to_string_lossy().ends_with("_history.txt"))
-        .collect();
-    files.extend(
-        [
-            ".bash_history",
-            ".zsh_history",
-            ".local/share/fish/fish_history",
-        ]
-        .iter()
-        .map(|f| home.join(f)),
-    );
-    let mut changed = 0;
-    for f in files {
-        let Ok(bytes) = std::fs::read(&f) else {
-            continue;
-        };
-        let text = String::from_utf8_lossy(&bytes);
-        if !text.contains(value) {
-            continue;
+    match std::fs::File::open(vault::vault_path()).map_err(|e| e.kind()) {
+        Err(std::io::ErrorKind::NotFound) => return Ok(Vec::new()),
+        Err(std::io::ErrorKind::PermissionDenied) => {
+            return Err(format!(
+                "can't reach the safe on 127.0.0.1:{} and may not read {}. If this runs in a sandbox, allow connections to 127.0.0.1:{0}",
+                platform::port(),
+                vault::vault_path().display()
+            ));
         }
-        let kept: String = text
-            .split_inclusive('\n')
-            .filter(|l| !l.contains(value))
-            .collect();
-        if vault::write_atomic(&f, kept.as_bytes()).is_ok() {
-            changed += 1;
-        }
+        _ => {}
     }
-    changed
+    Ok(Vault::load()?
+        .secrets
+        .iter()
+        .map(|(n, e)| json!({ "name": n, "sites": e.hosts, "updated": vault::date(e.updated), "pending": e.pending, "tampered": false }))
+        .collect())
 }
 
 fn list(rest: &[String]) -> Result<()> {
@@ -427,15 +612,7 @@ fn list(rest: &[String]) -> Result<()> {
         [f] if f == "--json" => true,
         [a, ..] => return Err(format!("unexpected `{a}`")),
     };
-    let keys: Vec<Value> = match running().and_then(|_| call("GET", "/smk/list", None).ok()) {
-        Some((200, v)) => v["keys"].as_array().cloned().unwrap_or_default(),
-        _ if !Vault::exists() => Vec::new(),
-        _ => Vault::load()?
-            .secrets
-            .iter()
-            .map(|(n, e)| json!({ "name": n, "sites": e.hosts, "updated": vault::date(e.updated), "pending": e.pending, "tampered": false }))
-            .collect(),
-    };
+    let keys = keys()?;
     if json_out {
         println!("{}", Value::Array(keys));
         return Ok(());
@@ -553,11 +730,10 @@ fn import(args: &[String]) -> Result<()> {
 
     // One value per name: the last one in a file wins (as dotenv loaders do);
     // across files, the first file wins and a different value is reported.
-    let existing: std::collections::BTreeSet<String> = if Vault::exists() {
-        Vault::load()?.secrets.keys().cloned().collect()
-    } else {
-        Default::default()
-    };
+    let existing: std::collections::BTreeSet<String> = keys()?
+        .iter()
+        .filter_map(|k| k["name"].as_str().map(str::to_string))
+        .collect();
     let mut chosen: std::collections::BTreeMap<String, (String, usize)> = Default::default();
     let mut conflicts = Vec::new();
     let mut skipped = Vec::new();
@@ -693,8 +869,7 @@ fn open_action(action: &str, rest: &[String]) -> Result<()> {
     if !vault::valid_name(name) {
         return Err(vault::bad_name(name));
     }
-    let known = Vault::exists() && Vault::load()?.secrets.contains_key(name);
-    if !known {
+    if !keys()?.iter().any(|k| k["name"] == name) {
         if action == "rotate" && interactive() {
             eprint!("{name} is not in the vault. Add it? [y/N] ");
             let mut line = String::new();
@@ -702,11 +877,13 @@ fn open_action(action: &str, rest: &[String]) -> Result<()> {
                 .read_line(&mut line)
                 .map_err(|e| e.to_string())?;
             if line.trim().eq_ignore_ascii_case("y") || line.trim().eq_ignore_ascii_case("yes") {
-                return add(name, &[]);
+                return add(name, &[], Given::Either);
             }
             return Ok(());
         }
-        return Err(format!("{name} is not in the vault. Add it: smk {name}"));
+        return Err(format!(
+            "{name} is not in the vault. Add it: smk {name} \"value\" \"site\""
+        ));
     }
     open_window(action, name)?;
     println!("Opened the Smokescreen window: {action} {name} after your passphrase.");
@@ -714,21 +891,21 @@ fn open_action(action: &str, rest: &[String]) -> Result<()> {
 }
 
 fn status() -> Result<()> {
-    let n = if Vault::exists() {
-        Vault::load().map(|v| v.secrets.len()).unwrap_or(0)
-    } else {
-        0
+    let safe = running();
+    let exists = match &safe {
+        Some(v) => v["vault"].as_bool() == Some(true),
+        None => Vault::exists(),
     };
     println!(
         "vault:  {} ({})",
         vault::vault_path().display(),
-        if Vault::exists() {
-            format!("{n} keys")
+        if exists {
+            format!("{} keys", keys().map(|k| k.len()).unwrap_or(0))
         } else {
             "not created".into()
         }
     );
-    match running() {
+    match safe {
         Some(v) => println!(
             "safe:   running, pid {}, {}",
             v["pid"],
@@ -760,7 +937,7 @@ fn status() -> Result<()> {
         if proxy == want {
             "uses smk"
         } else {
-            "doesn't use smk yet (open a new terminal)"
+            "doesn't use smk yet (open a new one; if that says the same, restart the app it runs in)"
         }
     );
     Ok(())
@@ -810,6 +987,7 @@ fn setup(rest: &[String]) -> Result<()> {
         println!("Next: choose your passphrase in the Smokescreen window that just opened.");
     }
     println!("The safe starts when you log in. Open a new terminal so programs use smk.");
+    println!("To tell your AI agents about smk, in every project: smk agents");
     Ok(())
 }
 
@@ -818,6 +996,8 @@ fn uninstall(rest: &[String]) -> Result<()> {
     if platform::touch_global() {
         platform::autostart_remove()?;
         platform::untrust_ca();
+        // A rules file it can't change is reported, not a reason to stop here.
+        let _ = agents::run(true, false);
         #[cfg(windows)]
         if let Some(dir) = std::env::current_exe()
             .ok()

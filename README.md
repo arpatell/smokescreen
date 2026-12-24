@@ -82,25 +82,41 @@ Run the same line again to update; your vault is kept. Options, as environment v
 
 **Using an AI agent?** Paste this repo's link and say "install smokescreen". Agent instructions are in [AGENTS.md](AGENTS.md).
 
+**Then run `smk agents`.** It tells the AI agents on your computer that smk exists, so "add Helius to smk" works in any project without explaining. It adds a short note to the global rules file of Claude Code, Codex, Gemini CLI and Copilot CLI, whichever you have. `smk agents --dry-run` shows the note and the files first (and is where to copy it from for any other agent); `smk agents --remove` takes it out.
+
 ## Commands
 
 | Command | What it does |
 |---|---|
-| `smk NAME "value" "site"` | Add a key, sent only to that site. More sites: `"site1" "site2"` or `"site1,site2"`; `*.example.com` covers its subdomains. Well-known names (OpenAI, Anthropic, Gemini, GitHub, Stripe and about 20 more) need no site. |
+| `smk NAME "value" "site"` | Add a key, sent only to that site. Either order works. Several sites go in one list with commas: `"site1,site2"`; `*.example.com` covers its subdomains. Well-known names (OpenAI, Anthropic, Gemini, GitHub, Stripe and about 20 more) need no site. |
 | `smk NAME - "site" < file` | The same, with the value read from stdin. |
 | `smk NAME "site"` | Set up a key's site (or sites) now, its value later. Agents can do this. Until it has a value, running it again changes the sites. |
 | `smk NAME "value"` | Add the value of a key set up that way. Shows its site and asks y/N first. |
+| `smk reserve NAME "site"` | Only the site, spelled out: refuses anything that isn't a site, so it's a safe command to allow an agent. |
+| `smk set NAME "value" ["site"]` | Only the value, spelled out: never takes it for a site. |
 | `smk list [--json]` | Names, sites and dates. Never values. |
 | `smk import FILE...` | Add every key from dotenv files. |
 | `smk import --find [DIR]` | Find every dotenv file under DIR (skipping `node_modules`, `.git`, build folders and templates like `.env.example`) and add their keys. |
-| `--dry-run` / `--clear` | Show what would be added / afterwards replace each value in the file with its placeholder. |
+| `--dry-run` | With any command that adds: check it and show the outcome, changing nothing. |
+| `--clear` | After an import, replace each value in the file with its placeholder. |
 | `smk reveal NAME` | Show a value, in the window, after your passphrase. |
 | `smk rotate NAME` | Replace a value, in the window. |
 | `smk sites NAME` | Change where a key may be sent, in the window. |
 | `smk rm NAME` | Delete a key, in the window. |
 | `smk ui` | Open the window. |
 | `smk status` / `start` / `stop` | The safe. |
-| `smk uninstall` | Undo the install: startup entry, PATH, global variables, certificate. |
+| `smk agents [--remove]` | Tell your AI agents about smk, in their global rules. |
+| `smk uninstall` | Undo the install: startup entry, PATH, global variables, certificate, the note from `smk agents`. |
+| `smk COMMAND --help` | More about one command. |
+
+A site can be a host (`api.example.com`), a full URL (`https://api.example.com/v1`, only its host is kept) or `*.example.com`.
+
+To use a key in a config file or a command, write its placeholder where the key would go:
+
+```text
+curl -H "Authorization: Bearer smk:ACME_API_KEY" https://api.acme.com/v1/me
+{"headers": {"Authorization": "Bearer smk:ACME_API_KEY"}}
+```
 
 Adding is allowed without your passphrase, so an agent can move all your keys in for you. Anything that replaces, deletes or redirects an existing key needs you, in the window.
 
@@ -132,7 +148,7 @@ Tested on Windows. macOS and Linux have most of these protections written but un
 | smuggle a second request past the safe, so the key lands in data the site stores (CWE-444) | requests on a key's connection are parsed strictly; two lengths, stray line breaks, folded or malformed headers and odd encodings close the connection |
 | make a site echo the key back | echoes are masked before the program sees them: as is, JSON-escaped, percent-encoded or base64, even when split across chunks, reads or WebSocket frames. Compressed replies can't be checked, so they are refused (502) |
 | guess a key a character at a time by watching for the masking's pause | after 3 such pauses that key is no longer sent until you type your passphrase again |
-| add a junk key that garbles replies, like a one-character value | values must be 8+ characters |
+| add a junk key that garbles replies, like a one-character value | values under 8 characters are kept, but never sent or masked |
 | bind a key to `*.github.io` or `*.co.uk` (anyone's site) | refused: wildcards over public suffixes ([Public Suffix List](https://publicsuffix.org)) |
 | crash the safe to get a dump of its memory | a crash ends it at once, without a crash dump or error report |
 | `smk get`, `smk reveal` | no command prints a value; reveal opens the window and needs your passphrase |
@@ -152,7 +168,7 @@ Be clear-eyed about these:
 - **Agents can use your keys.** That's the point: if a program can call OpenAI with your key, so can an agent. What it can't do is *take* the key away. If a site lets one key create others (admin keys), an agent can use that to make a new key it can read. Don't add keys with that power.
 - **A keylogger or a fake window.** A program running as you can record your keyboard, or draw a convincing fake Smokescreen window to phish your passphrase. With the passphrase and a copy of `vault.json` it could decrypt your keys. Only type your passphrase when *you* asked for the window or it says a program you're running needs a key.
 - **The clipboard.** If you copy a key from a website to paste it into smk, it sits on your clipboard (and in Windows clipboard history) where any program can read it. Typing it, or turning off clipboard history, avoids that.
-- **Keys passed as arguments.** `smk NAME "value"` removes that line from the PowerShell, bash, zsh and fish history files afterwards, but the shell that ran it still remembers it until you close it, and other programs can see a command line while it runs. Use the window's ADD instead, or pipe it in: `smk NAME - "site" < file`.
+- **Keys passed as arguments.** `smk NAME "value"` removes that line from the PowerShell, bash, zsh and fish history files, and the safe removes it again if a shell writes it back (bash does when it closes). But the terminal window still shows it, and the up arrow brings it back, until you close it; and other programs can see a command line while it runs. Use the window's ADD instead, or pipe it in: `smk NAME - "site" < file`.
 - **A site that transforms a key before echoing it** in some other way (hex, reversed, hashed is fine) won't be masked.
 - **What `vault.json` plus your passphrase gives.** Whoever has both has your keys, and smk's certificate authorities. Those can only vouch for the domains your keys go to (X.509 name constraints, which Windows, OpenSSL and rustls enforce), never for your bank or email.
 - **Admin rights.** A program running as administrator can get around everything here.
