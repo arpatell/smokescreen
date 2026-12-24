@@ -1,7 +1,7 @@
 # Installs Smokescreen (smk) for the current user. No admin rights needed.
 #   irm https://raw.githubusercontent.com/arpatell/smokescreen/main/install.ps1 | iex
 # Options (environment variables):
-#   SMK_VERSION      a release to install, like v0.1.0 (default: the latest)
+#   SMK_VERSION      a release to install, like v1.0.0 (default: the latest)
 #   SMK_INSTALL_DIR  where to put smk.exe (default: %LOCALAPPDATA%\Programs\smokescreen)
 #   SMK_FROM         install this local smk.exe instead of downloading one
 #   SMK_REQUIRE_ATTESTATION  set to 1 to refuse to install unless the GitHub CLI

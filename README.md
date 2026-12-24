@@ -116,7 +116,7 @@ Nothing asks you to approve them: smk doesn't put them in your operating system'
 
 Then open a new terminal so programs pick up the settings. A terminal app that was already open (Windows Terminal is an exception) may need restarting first, because new tabs copy the app's old environment.
 
-Run the same line again to update; your vault is kept. Options, as environment variables: `SMK_VERSION=v0.1.0` (a specific release), `SMK_INSTALL_DIR` (another folder), `SMK_FROM=path/to/smk` (install a binary you already have, for example one built with `cargo build --release`).
+Run the same line again to update; your vault is kept. Options, as environment variables: `SMK_VERSION=v1.0.0` (a specific release), `SMK_INSTALL_DIR` (another folder), `SMK_FROM=path/to/smk` (install a binary you already have, for example one built with `cargo build --release`).
 
 **Using an AI agent?** Paste this repo's link and say "install smokescreen". Agent instructions are in [AGENTS.md](AGENTS.md).
 

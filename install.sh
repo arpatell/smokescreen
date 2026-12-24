@@ -2,7 +2,7 @@
 # Installs Smokescreen (smk) for the current user (macOS, Linux). No sudo needed.
 #   curl -fsSL https://raw.githubusercontent.com/arpatell/smokescreen/main/install.sh | sh
 # Options (environment variables):
-#   SMK_VERSION      a release to install, like v0.1.0 (default: the latest)
+#   SMK_VERSION      a release to install, like v1.0.0 (default: the latest)
 #   SMK_INSTALL_DIR  where to put smk (default: ~/.local/bin)
 #   SMK_FROM         install this local smk binary instead of downloading one
 #   SMK_REQUIRE_ATTESTATION  set to 1 to refuse to install unless the GitHub CLI
