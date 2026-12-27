@@ -57,7 +57,11 @@ pub struct Entry {
     /// Sites this key may be sent to. A copy of what is sealed in `value`.
     #[serde(default)]
     pub hosts: Vec<String>,
-    /// base64 age ciphertext of the sealed `{n, h, v}` record.
+    /// Places in a request it may go besides the standard ones (see `spots`).
+    /// A copy of what is sealed in `value`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spots: Vec<String>,
+    /// base64 age ciphertext of the sealed `{n, h, s, v}` record.
     pub value: String,
     pub updated: u64,
     /// Set up with its sites but no value yet (`smk NAME "site"`): the next
@@ -100,6 +104,8 @@ pub struct CaEntry {
 struct Sealed {
     n: String,
     h: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    s: Vec<String>,
     v: String,
 }
 
@@ -110,9 +116,11 @@ impl Drop for Sealed {
 }
 
 /// A decrypted secret. Only ever exists inside the safe.
+#[derive(Clone, Default)]
 pub struct Secret {
     pub value: Zeroizing<String>,
     pub hosts: Vec<String>,
+    pub spots: Vec<String>,
 }
 
 pub fn home() -> PathBuf {
@@ -475,24 +483,31 @@ impl Vault {
         );
         let mut sealed: Sealed =
             serde_json::from_slice(&plain).map_err(|_| format!("{name} is damaged"))?;
-        if sealed.n != name || sealed.h != entry.hosts {
+        if sealed.n != name || sealed.h != entry.hosts || sealed.s != entry.spots {
             return Err(format!("{name} {TAMPERED}: its name or sites were edited"));
         }
         Ok(Secret {
             value: Zeroizing::new(std::mem::take(&mut sealed.v)),
             hosts: std::mem::take(&mut sealed.h),
+            spots: std::mem::take(&mut sealed.s),
         })
     }
 
     /// A name and its sites, with no value yet.
-    pub fn put_pending(&mut self, name: &str, hosts: &[String]) -> Result<()> {
+    pub fn put_pending(&mut self, name: &str, hosts: &[String], spots: &[String]) -> Result<()> {
         if !valid_name(name) {
             return Err(bad_name(name));
         }
-        self.seal(name, "", hosts, true)
+        self.seal(name, "", hosts, spots, true)
     }
 
-    pub fn put(&mut self, name: &str, value: &str, hosts: &[String]) -> Result<()> {
+    pub fn put(
+        &mut self,
+        name: &str,
+        value: &str,
+        hosts: &[String],
+        spots: &[String],
+    ) -> Result<()> {
         if !valid_name(name) {
             return Err(bad_name(name));
         }
@@ -502,14 +517,23 @@ impl Vault {
         if value.len() > MAX_VALUE {
             return Err(format!("{name}: the value is larger than 1 MiB"));
         }
-        self.seal(name, value, hosts, false)
+        self.seal(name, value, hosts, spots, false)
     }
 
-    fn seal(&mut self, name: &str, value: &str, hosts: &[String], pending: bool) -> Result<()> {
+    fn seal(
+        &mut self,
+        name: &str,
+        value: &str,
+        hosts: &[String],
+        spots: &[String],
+        pending: bool,
+    ) -> Result<()> {
         let hosts = normalize_hosts(hosts)?;
+        let spots = crate::spots::settle(&hosts, spots)?;
         let record = Sealed {
             n: name.to_string(),
             h: hosts.clone(),
+            s: spots.clone(),
             v: value.to_string(),
         };
         let json = Zeroizing::new(serde_json::to_vec(&record).map_err(|e| e.to_string())?);
@@ -518,6 +542,7 @@ impl Vault {
             name.to_string(),
             Entry {
                 hosts,
+                spots,
                 value: sealed,
                 updated: now(),
                 pending,
@@ -774,7 +799,7 @@ mod tests {
     fn keys_can_wait_for_their_value() {
         let pass = SecretString::from("correct horse".to_string());
         let (mut v, id) = Vault::create(&pass).unwrap();
-        v.put_pending("LATER_KEY", &["api.example.com".to_string()])
+        v.put_pending("LATER_KEY", &["api.example.com".to_string()], &[])
             .unwrap();
         let hosts = v.secrets["LATER_KEY"].hosts.clone();
         assert!(v.secrets["LATER_KEY"].pending);
@@ -782,7 +807,7 @@ mod tests {
         let s = v.open(&id, "LATER_KEY").unwrap();
         assert!(s.value.is_empty());
         assert_eq!(s.hosts, hosts);
-        v.put("LATER_KEY", "the-real-value", &hosts).unwrap();
+        v.put("LATER_KEY", "the-real-value", &hosts, &[]).unwrap();
         assert!(!v.secrets["LATER_KEY"].pending);
         assert_eq!(*v.open(&id, "LATER_KEY").unwrap().value, "the-real-value");
     }
@@ -793,10 +818,10 @@ mod tests {
         let (mut vault, id) = Vault::create(&pass).unwrap();
         let site = ["api.example.com".to_string()];
         for value in ["1", "a short message", "12345678"] {
-            vault.put("K", value, &site).unwrap();
+            vault.put("K", value, &site, &[]).unwrap();
             assert_eq!(*vault.open(&id, "K").unwrap().value, value);
         }
-        assert!(vault.put("K", "", &site).is_err());
+        assert!(vault.put("K", "", &site, &[]).is_err());
     }
 
     #[test]
@@ -839,6 +864,7 @@ mod tests {
                 "API_KEY",
                 "s3cret value\nline2",
                 &["api.example.com".into()],
+                &[],
             )
             .unwrap();
         let json = serde_json::to_string(&vault).unwrap();
@@ -868,12 +894,22 @@ mod tests {
         let pass = SecretString::from("correct horse".to_string());
         let (mut vault, id) = Vault::create(&pass).unwrap();
         vault
-            .put("A", "a-value-1", &["a.example.com".into()])
+            .put(
+                "A",
+                "a-value-1",
+                &["a.example.com".into()],
+                &["header api_key".into()],
+            )
             .unwrap();
         vault
-            .put("B", "b-value-2", &["b.example.com".into()])
+            .put("B", "b-value-2", &["b.example.com".into()], &[])
             .unwrap();
-        // Point A's key at another site by editing the plain-text copy.
+        assert_eq!(vault.open(&id, "A").unwrap().spots, ["header api_key"]);
+        // Let A's key into another place, or at another site, by editing the
+        // plain-text copy.
+        vault.secrets.get_mut("A").unwrap().spots = vec!["header title".into()];
+        assert!(vault.open(&id, "A").err().unwrap().contains(TAMPERED));
+        vault.secrets.get_mut("A").unwrap().spots = vec!["header api_key".into()];
         vault.secrets.get_mut("A").unwrap().hosts = vec!["evil.example.com".into()];
         assert!(vault.open(&id, "A").err().unwrap().contains(TAMPERED));
         // Move B's sealed value under A's name.
