@@ -4,11 +4,12 @@
 //!   encrypted end to end; smk never sees inside it.
 //! - For a site a key belongs to, smk ends the program's TLS with a certificate
 //!   from its own local authority, swaps `smk:NAME` for the real key in
-//!   credential headers, and opens its own verified TLS connection (post-quantum
+//!   headers and the URL, and opens its own verified TLS connection (post-quantum
 //!   key exchange first) to the real site.
-//! - A key is only ever added to requests for its own sites, only in
-//!   credential headers and URL parameters, and only when the Host header
-//!   matches the site the connection was opened to.
+//! - A key is only ever added to requests for its own sites, in any
+//!   header or part of the URL except ones that hold content (a title, file
+//!   metadata), never in the body, and only when the Host header matches the
+//!   site the connection was opened to.
 //! - Requests on those connections are parsed strictly: anything a site could
 //!   read differently (two lengths, stray line breaks, odd encodings) is
 //!   refused, so a key can never end up inside what the site takes as data.
@@ -388,63 +389,78 @@ pub struct Key {
     pub value: Zeroizing<String>,
 }
 
-/// Header names that carry credentials. Keys are only swapped into these:
-/// `Authorization`, the common API key headers, and a vendor's own
-/// (`X-Goog-Api-Key`, `DD-API-KEY`, `X-Shopify-Access-Token`).
-pub fn credential_header(name: &str) -> bool {
-    let n = name.to_ascii_lowercase();
-    if matches!(
-        n.as_str(),
-        "authorization"
-            | "api-key"
-            | "apikey"
-            | "x-api-key"
-            | "x-apikey"
-            | "x-api-token"
-            | "x-auth-token"
-            | "x-access-token"
-            | "x-token"
-            | "private-token"
-            | "ocp-apim-subscription-key"
-    ) {
-        return true;
+/// Last words of names whose value is content: text a site stores or shows
+/// (`Title`, `?text=`), where a key would end up in front of others.
+const CONTENT: &[&str] = &[
+    "agent",
+    "body",
+    "caption",
+    "comment",
+    "content",
+    "data",
+    "desc",
+    "description",
+    "filename",
+    "label",
+    "message",
+    "msg",
+    "name",
+    "note",
+    "notes",
+    "q",
+    "query",
+    "search",
+    "status",
+    "subject",
+    "summary",
+    "tag",
+    "tags",
+    "text",
+    "title",
+    "value",
+];
+
+/// Whether a header or URL parameter holds content rather than a credential.
+/// Sites call their key fields all sorts of things, so a key goes into any
+/// name but these.
+fn holds_content(name: &str) -> bool {
+    let mut words = vec![String::new()];
+    let mut lower = false;
+    for c in name.chars() {
+        // A new word at a separator and inside camelCase.
+        if !c.is_ascii_alphanumeric() || (c.is_ascii_uppercase() && lower) {
+            words.push(String::new());
+        }
+        lower = c.is_ascii_lowercase();
+        if c.is_ascii_alphanumeric() {
+            words.last_mut().unwrap().push(c.to_ascii_lowercase());
+        }
     }
-    let rest = n.strip_prefix("x-").unwrap_or(&n);
-    let Some((vendor, kind)) = rest.split_once('-') else {
-        return false;
-    };
-    !vendor.is_empty()
-        && vendor.bytes().all(|b| b.is_ascii_alphanumeric())
-        && matches!(
-            kind,
-            "api-key"
-                | "apikey"
-                | "key"
-                | "token"
-                | "api-token"
-                | "access-token"
-                | "auth-token"
-                | "secret"
-                | "api-secret"
-        )
+    words.retain(|w| !w.is_empty());
+    // A file's metadata, whatever it is called: X-Amz-Meta-*, X-Bz-Info-*.
+    words
+        .iter()
+        .any(|w| ["meta", "metadata", "info", "idempotency"].contains(&w.as_str()))
+        || words.last().is_some_and(|w| CONTENT.contains(&w.as_str()))
 }
 
-/// URL parameters that carry credentials (`?api-key=`, `?key=`, `?token=`).
-pub fn credential_param(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "key"
-            | "apikey"
-            | "api-key"
-            | "api_key"
-            | "token"
-            | "access_token"
-            | "access-token"
-            | "api_token"
-            | "api-token"
-            | "auth"
-            | "auth_token"
-    )
+/// Headers about the request itself, which never carry a key.
+fn request_header(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n.starts_with("content-")
+        || n.starts_with("proxy-")
+        || [
+            "host",
+            "origin",
+            "referer",
+            "connection",
+            "transfer-encoding",
+            "te",
+            "trailer",
+            "upgrade",
+            "expect",
+        ]
+        .contains(&n.as_str())
 }
 
 /// A value that can go into a header as it is: printable ASCII only, so it
@@ -455,7 +471,7 @@ fn header_safe(v: &str) -> bool {
 
 /// Swap placeholders in one header value. Handles `Basic base64(user:pass)`.
 pub fn substitute(name: &str, value: &str, keys: &[Key]) -> Option<String> {
-    if !credential_header(name) {
+    if request_header(name) || holds_content(name) {
         return None;
     }
     let swap = |s: &str, raw: bool| -> Option<String> {
@@ -500,48 +516,58 @@ pub fn substitute(name: &str, value: &str, keys: &[Key]) -> Option<String> {
     swap(value, true)
 }
 
-/// Swap a placeholder that is the whole value of a credential URL parameter,
-/// like `?api-key=smk:NAME`. Some APIs (Helius RPC) only take keys in the
-/// URL. The placeholder may arrive with its colon percent-encoded.
-pub fn substitute_query(target: &str, keys: &[Key]) -> Option<String> {
-    let (path, query) = target.split_once('?')?;
-    let (query, frag) = match query.split_once('#') {
-        Some((q, f)) => (q, Some(f)),
-        None => (query, None),
-    };
-    let mut changed = false;
-    let parts: Vec<String> = query
-        .split('&')
-        .map(|pair| {
-            let Some((k, v)) = pair.split_once('=') else {
-                return pair.to_string();
-            };
-            if !credential_param(k) {
-                return pair.to_string();
-            }
-            let v_plain = v.replace("%3A", ":").replace("%3a", ":");
-            match keys
-                .iter()
-                .find(|key| crate::vault::placeholder(&key.name) == v_plain)
-            {
-                Some(key) => {
+/// Swap placeholders in a URL: anywhere in its path (`/v2/smk:NAME`) and in
+/// the value of any parameter that isn't content. The placeholder may arrive
+/// with its colon percent-encoded.
+pub fn substitute_target(target: &str, keys: &[Key]) -> Option<String> {
+    let swap = |text: &str| -> Option<String> {
+        let mut out = text.to_string();
+        let mut changed = false;
+        for k in keys {
+            for colon in [":", "%3A", "%3a"] {
+                let ph = format!("smk{colon}{}", k.name);
+                let mut i = 0;
+                while let Some(pos) = out[i..].find(&ph) {
+                    let (at, end) = (i + pos, i + pos + ph.len());
+                    // Exact token match: smk:A never matches inside smk:AB.
+                    if out[end..].starts_with(|c: char| c == '_' || c.is_ascii_alphanumeric()) {
+                        i = end;
+                        continue;
+                    }
+                    let value = url_encode(k.value.as_bytes(), true);
+                    out.replace_range(at..end, &value);
+                    i = at + value.len();
                     changed = true;
-                    format!("{k}={}", *url_encode(key.value.as_bytes(), true))
                 }
-                None => pair.to_string(),
             }
-        })
-        .collect();
+        }
+        changed.then_some(out)
+    };
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (target, None),
+    };
+    let new_path = swap(path);
+    let mut changed = new_path.is_some();
+    let mut out = new_path.unwrap_or_else(|| path.to_string());
+    for (n, pair) in query.into_iter().flat_map(|q| q.split('&')).enumerate() {
+        out.push(if n == 0 { '?' } else { '&' });
+        let new = pair
+            .split_once('=')
+            .filter(|(name, _)| !holds_content(name))
+            .and_then(|(name, v)| Some((name, Zeroizing::new(swap(v)?))));
+        match new {
+            Some((name, v)) => {
+                changed = true;
+                out.push_str(name);
+                out.push('=');
+                out.push_str(&v);
+            }
+            None => out.push_str(pair),
+        }
+    }
     if !changed {
         return None;
-    }
-    let mut out = format!("{path}?{}", parts.join("&"));
-    for mut p in parts {
-        p.zeroize();
-    }
-    if let Some(f) = frag {
-        out.push('#');
-        out.push_str(f);
     }
     Some(out)
 }
@@ -616,7 +642,7 @@ fn relay_requests(down: &Tls, up: &Tls, host: &str, keys: &[Key], queue: &Queue)
             head.get("host").map(host_of).unwrap_or_default()
         };
         if named == host {
-            if let Some(t) = substitute_query(&head.target, keys) {
+            if let Some(t) = substitute_target(&head.target, keys) {
                 head.target = t;
             }
             for (k, v) in head.headers.iter_mut() {
@@ -1458,31 +1484,50 @@ mod tests {
     }
 
     #[test]
-    fn swaps_credential_url_parameters() {
+    fn swaps_keys_anywhere_in_a_url_but_content() {
         let k = keys();
-        assert_eq!(
-            substitute_query("/?api-key=smk:HELIOS_API_KEY", &k).unwrap(),
-            "/?api-key=hk-REAL-123"
-        );
-        assert_eq!(
-            substitute_query("/v0/x?cluster=main&api-key=smk%3AHELIOS_API_KEY#top", &k).unwrap(),
-            "/v0/x?cluster=main&api-key=hk-REAL-123#top"
-        );
-        // Special characters are percent-encoded.
-        assert_eq!(
-            substitute_query("/?token=smk:PASS", &k).unwrap(),
-            "/?token=p%40ss-word%2F9"
-        );
-        // Not a credential parameter, not the whole value, or no query: untouched.
-        assert!(substitute_query("/?q=smk:HELIOS_API_KEY", &k).is_none());
-        assert!(substitute_query("/?note_key=smk:HELIOS_API_KEY", &k).is_none());
-        assert!(substitute_query("/?api-key=xsmk:HELIOS_API_KEY", &k).is_none());
-        assert!(substitute_query("/?api-key=smk:HELIOS_API_KEY_2", &k).is_none());
-        assert!(substitute_query("/smk:HELIOS_API_KEY", &k).is_none());
+        for (from, to) in [
+            ("/?api-key=smk:HELIOS_API_KEY", "/?api-key=hk-REAL-123"),
+            (
+                "/v0/x?cluster=main&api-key=smk%3AHELIOS_API_KEY#top",
+                "/v0/x?cluster=main&api-key=hk-REAL-123#top",
+            ),
+            ("/?appid=smk:HELIOS_API_KEY", "/?appid=hk-REAL-123"),
+            (
+                "/?whatever=smk:HELIOS_API_KEY&b",
+                "/?whatever=hk-REAL-123&b",
+            ),
+            (
+                "/?auth=Bearer%20smk:HELIOS_API_KEY",
+                "/?auth=Bearer%20hk-REAL-123",
+            ),
+            // In the path: Alchemy, Infura, Telegram.
+            ("/v2/smk:HELIOS_API_KEY", "/v2/hk-REAL-123"),
+            (
+                "/botsmk%3aHELIOS_API_KEY/getMe?x=1",
+                "/bothk-REAL-123/getMe?x=1",
+            ),
+            // Special characters are percent-encoded.
+            ("/?token=smk:PASS", "/?token=p%40ss-word%2F9"),
+            ("/smk:PASS/x", "/p%40ss-word%2F9/x"),
+        ] {
+            assert_eq!(substitute_target(from, &k).as_deref(), Some(to), "{from}");
+        }
+        // Content, a longer name, or nothing to swap: untouched.
+        for t in [
+            "/?q=smk:HELIOS_API_KEY",
+            "/post?text=smk:HELIOS_API_KEY",
+            "/?messageText=smk:HELIOS_API_KEY",
+            "/?api-key=smk:HELIOS_API_KEY_2",
+            "/v2/smk:HELIOS_API_KEY_2",
+            "/v2/x?y=z",
+        ] {
+            assert!(substitute_target(t, &k).is_none(), "{t}");
+        }
     }
 
     #[test]
-    fn swaps_only_credential_headers() {
+    fn swaps_keys_in_any_header_but_content() {
         let k = keys();
         assert_eq!(
             substitute("Authorization", "Bearer smk:HELIOS_API_KEY", &k).unwrap(),
@@ -1490,13 +1535,15 @@ mod tests {
         );
         for h in [
             "x-api-key",
-            "Api-Key",
-            "X-Goog-Api-Key",
-            "DD-API-KEY",
-            "xi-api-key",
+            "api_key",
+            "ApiKey",
             "X-Shopify-Access-Token",
-            "PRIVATE-TOKEN",
             "Ocp-Apim-Subscription-Key",
+            "X-Message-Api-Key",
+            "X-Anything-At-All",
+            "Password",
+            "Cookie",
+            "Sec-WebSocket-Protocol",
         ] {
             assert_eq!(
                 substitute(h, "smk:HELIOS_API_KEY", &k).as_deref(),
@@ -1505,12 +1552,16 @@ mod tests {
             );
         }
         for h in [
-            "X-Request-Id",
+            "Host",
+            "Referer",
             "User-Agent",
-            "X-My-Saved-Note-Token",
-            "Cookie",
-            "X-Comment",
-            "Password",
+            "Content-Disposition",
+            "Proxy-Authorization",
+            "Title",
+            "X-Trace-Note",
+            "X-Amz-Meta-Api-Key",
+            "X-Bz-Info-Token",
+            "Idempotency-Key",
         ] {
             assert!(substitute(h, "smk:HELIOS_API_KEY", &k).is_none(), "{h}");
         }

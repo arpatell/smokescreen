@@ -36,10 +36,10 @@ When the user wants to use a service and hasn't added its key, set the key up wi
 - See what exists: `smk list` or `smk list --json` (`[{"name", "sites", "updated", "pending", "tampered"}]`; `pending: true` means it has a site but no value yet).
 - Write code that reads the environment variable as usual (`process.env.OPENAI_API_KEY`, `os.environ["OPENAI_API_KEY"]`) and sends it in an auth header. Run the program normally; no wrapper needed.
 - In a config file or a command, write the placeholder where the key would go: `"Authorization": "Bearer smk:NAME"`.
-- The program must make HTTPS requests through `HTTPS_PROXY` (Python requests/httpx, the OpenAI and Anthropic SDKs, Node 24+ fetch and curl all do). The value it holds is the placeholder; the real key is added in auth headers and key-like URL parameters (`?api-key=smk:NAME`), only for the key's own sites.
+- The program must make HTTPS requests through `HTTPS_PROXY` (Python requests/httpx, the OpenAI and Anthropic SDKs, Node 24+ fetch and curl all do). The value it holds is the placeholder; the real key is added in headers and the URL, only for the key's own sites.
 - Every key has a site. An old key listed with no site is never sent: ask the user to set one with `smk sites NAME`.
 - If a request fails with an auth error, check `smk status`: after a login the safe waits for the user's passphrase in the window, or it may be stopped (`smk start`).
-- A key is only added in `Authorization`, `X-Api-Key`-style headers (`Api-Key`, `X-<Vendor>-Api-Key`, `X-<Vendor>-Token`) or key URL parameters (`key`, `api-key`, `api_key`, `token`, `access_token`). Other headers get the placeholder as is.
+- A key works in any header and anywhere in the URL (`?api_key=smk:NAME`, `/v2/smk:NAME`), whatever the site calls the field. It is not added to a request's body, or to fields that hold content (a title, a message, file metadata).
 - A 502 saying the site "sent a compressed reply" means the site ignored smk's request for an uncompressed one. Nothing to fix on your side; tell the user.
 - A value under 8 characters is saved but never sent to a site (programs can't use it). A wildcard site may not cover a public suffix (`*.github.io`, `*.co.uk`): name the exact host.
 - Use Python, Node or curl for requests that need a key. PowerShell's `Invoke-WebRequest`/`Invoke-RestMethod` and other .NET programs only trust the Windows certificate store, which smk doesn't use, so they never get the key.

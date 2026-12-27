@@ -139,9 +139,9 @@ check('Basic auth with smk:PASS works (requests)', r.get('basic_status') == 200,
 hd = {k.lower(): v for k, v in r.get('headers', {}).items()}
 check('real key reached httpbin (echo is masked, same length as the real key)', hd.get('authorization') == 'Bearer ' + '*' * len(VALUES['BEARER_KEY']), hd.get('authorization'))
 check('echoed key never reaches the program', no_values(r.get('headers_text', '')))
-check('key not put into non-credential headers (X-Trace-Note)', hd.get('x-trace-note') == 'smk:BEARER_KEY', hd)
+check('key not put into headers that hold content (X-Trace-Note)', hd.get('x-trace-note') == 'smk:BEARER_KEY', hd)
 check('site the key is not bound to receives only the placeholder', r.get('unbound_auth') == 'Bearer smk:BEARER_KEY', r.get('unbound_auth'))
-check('placeholder in a URL is not replaced', r.get('url_arg') == 'smk:PASS', r.get('url_arg'))
+check('placeholder in a URL is replaced (echo masked)', r.get('url_arg') and set(r['url_arg']) == {'*'}, r.get('url_arg'))
 check('placeholder in a body is not replaced', r.get('body') == 'smk:PASS', r.get('body'))
 check('plain http:// never gets a key', r.get('plain_http_auth') == 'Bearer smk:BEARER_KEY', r.get('plain_http_auth'))
 check('upstream TLS uses post-quantum key exchange', 'kex=X25519MLKEM768' in r.get('pq_trace', []), r.get('pq_trace'))
@@ -327,6 +327,11 @@ check('a value with several sites keeps them all', code == 0 and lst.get('MULTI2
 for host in ('httpbin.org', 'postman-echo.com'):
     r = client('echo', host, 'MULTI2_KEY')
     check(f'...and the key reaches each of them ({host}, echo masked)', r.get('auth') == 'Bearer ' + '*' * len(VALUES['MULTI2_KEY']), r)
+
+r = client('named', 'postman-echo.com', 'MULTI2_KEY', 'api_key')
+check('a key goes into an api_key header too (echo masked)', r.get('got') == '*' * len(VALUES['MULTI2_KEY']), r)
+r = client('named', 'postman-echo.com', 'MULTI2_KEY', 'X-Amz-Meta-Api-Key')
+check('...but not into file metadata', r.get('got') == 'smk:MULTI2_KEY', r)
 
 # ---- 11. commands that say which one is meant, --help and --dry-run --------
 def keys():

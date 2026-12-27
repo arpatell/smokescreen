@@ -83,7 +83,7 @@ $ python app.py                   # ...and the app still talks to OpenAI normall
 
 1. **The safe.** `smk` runs a small background process, *the safe*, which holds your keys. It locks itself so that no other program running as you can read its memory, inject code into it or debug it. You can still stop it at any time.
 2. **Placeholders everywhere.** Every program gets an environment variable per key, but its value is a placeholder: `OPENAI_API_KEY=smk:OPENAI_API_KEY`. Agents can read the names and use them. The placeholders are worthless on their own.
-3. **The swap happens on the way out.** Programs are pointed at the safe as their HTTPS proxy. When an HTTPS request to a key's own site (say `api.openai.com`) carries `smk:OPENAI_API_KEY` in an auth header or a key-like URL parameter (`?api-key=`), the safe puts the real key in its place and sends the request on. Every key has a site, so a server that isn't the key's site never gets it. The program never holds the real key, so it can't print it, log it, or send it anywhere else.
+3. **The swap happens on the way out.** Programs are pointed at the safe as their HTTPS proxy. When an HTTPS request to a key's own site (say `api.openai.com`) carries `smk:OPENAI_API_KEY` in a header or the URL, the safe puts the real key in its place and sends the request on. Every key has a site, so a server that isn't the key's site never gets it. The program never holds the real key, so it can't print it, log it, or send it anywhere else.
 4. **You approve anything sensitive in the safe's own window.** Seeing, replacing or deleting a key, changing where it may be sent, and your passphrase all happen only in the Smokescreen window. The window draws itself pixel by pixel, is hidden from screenshots and screen recording, and on Windows ignores keystrokes and clicks that software generates. The terminal never asks for your passphrase and never prints a value.
 
 Nothing to change in your code: it keeps reading `process.env.OPENAI_API_KEY` or `os.environ["OPENAI_API_KEY"]`.
@@ -162,7 +162,7 @@ Names follow environment-variable rules: letters, digits and `_`, not starting w
 
 ## Which programs work
 
-Anything that sends the key in an HTTP header (`Authorization: Bearer …`, `x-api-key`, Basic auth and other headers whose name contains `auth`, `key`, `token`, `secret`, `password` or `credential`) over HTTPS, and that uses `HTTPS_PROXY`. That covers most API keys and most tools:
+Anything that sends the key over HTTPS in a header or in the URL, whatever the site calls the field (`Authorization: Bearer …`, `api_key`, Basic auth, `?appid=`, `/v2/<key>/…`), and that uses `HTTPS_PROXY`. Not in the request's body. That covers most API keys and most tools:
 
 - Python (`requests`, `httpx`, the OpenAI and Anthropic SDKs), Node 24+ (`fetch`), and curl (Windows' own curl too).
 - Not: programs that only trust the operating system's certificate store, such as PowerShell's `Invoke-WebRequest`/`Invoke-RestMethod` and other .NET programs, or Go programs on Windows. They refuse smk's certificate: their first request to a key's site fails, after which smk lets their traffic to that site through untouched, so they never get the key.
@@ -182,7 +182,8 @@ Tested on Windows. macOS and Linux have most of these protections written but un
 | read `~/.smokescreen/vault.json` | names and sites only; values are encrypted |
 | read the safe's memory, inject code, debug it, hijack its threads | refused by Windows (the safe's process and threads are locked) |
 | load a DLL into the safe through a window hook | refused (the safe loads only Microsoft-signed DLLs and no hooks) |
-| send the key to its own server | the safe only adds a key for that key's own sites, only in auth headers (`Authorization`, `X-Api-Key`, `X-<Vendor>-Token` and the like) or key URL parameters (`key`, `api-key`, `token`...), only over HTTPS on port 443 |
+| send the key to its own server | the safe only adds a key for that key's own sites, only over HTTPS on port 443 |
+| post the key somewhere it can read it back, like a message or a file | the safe never adds a key to a request's body, nor to headers and URL parameters that hold content (`Title`, `?text=`, file metadata such as `X-Amz-Meta-*`) |
 | smuggle a second request past the safe, so the key lands in data the site stores (CWE-444) | requests on a key's connection are parsed strictly; two lengths, stray line breaks, folded or malformed headers and odd encodings close the connection |
 | make a site echo the key back | echoes are masked before the program sees them: as is, JSON-escaped, percent-encoded or base64, even when split across chunks, reads or WebSocket frames. Compressed replies can't be checked, so they are refused (502) |
 | guess a key a character at a time by watching for the masking's pause | after 3 such pauses that key is no longer sent until you type your passphrase again |
@@ -204,6 +205,7 @@ Tested on Windows. macOS and Linux have most of these protections written but un
 Be clear-eyed about these:
 
 - **Agents can use your keys.** That's the point: if a program can call OpenAI with your key, so can an agent. What it can't do is *take* the key away. If a site lets one key create others (admin keys), an agent can use that to make a new key it can read. Don't add keys with that power.
+- **A site that publishes something odd.** smk puts a key in any other header or part of the URL, because sites name their key fields all sorts of ways. If a key's own site stores one of those and shows it elsewhere, an agent could put the key there and read it back. Give agents keys with as few permissions as the job needs.
 - **A keylogger or a fake window.** A program running as you can record your keyboard, or draw a convincing fake Smokescreen window to phish your passphrase. With the passphrase and a copy of `vault.json` it could decrypt your keys. Only type your passphrase when *you* asked for the window or it says a program you're running needs a key.
 - **The clipboard.** If you copy a key from a website to paste it into smk, it sits on your clipboard (and in Windows clipboard history) where any program can read it. Typing it, or turning off clipboard history, avoids that.
 - **Keys passed as arguments.** `smk NAME "value"` removes that line from the PowerShell, bash, zsh and fish history files, and the safe removes it again if a shell writes it back (bash does when it closes). But the terminal window still shows it, and the up arrow brings it back, until you close it; and other programs can see a command line while it runs. Use the window's ADD instead, or pipe it in: `smk NAME - "site" < file`.

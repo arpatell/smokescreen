@@ -86,6 +86,11 @@ elif mode == 'echo':
     import requests
     r = requests.get(f'https://{sys.argv[2]}/headers', timeout=30, headers={'Authorization': 'Bearer ' + env(sys.argv[3])})
     out['auth'] = {k.lower(): v for k, v in r.json().get('headers', {}).items()}.get('authorization')
+if mode == 'named':
+    # The placeholder alone in a header of any name.
+    import requests
+    r = requests.get(f'https://{sys.argv[2]}/headers', timeout=30, headers={sys.argv[4]: env(sys.argv[3])})
+    out['got'] = {k.lower(): v for k, v in r.json().get('headers', {}).items()}.get(sys.argv[4].lower())
 if mode == 'hold':
     # Use a key, then wait so the test can search this process's memory.
     import requests, time

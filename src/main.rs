@@ -174,9 +174,9 @@ HTTPS to the key's site, the safe swaps in the real key on the way out. Write
 it wherever the key would go, also in a config file:
   curl -H \"Authorization: Bearer smk:ACME_API_KEY\" https://api.acme.com/v1/me
   {\"headers\": {\"Authorization\": \"Bearer smk:ACME_API_KEY\"}}
-Works in auth headers (Authorization, X-Api-Key, X-<Vendor>-Token...) and key
-URL parameters (?api-key=, ?api_key=, ?key=, ?token=), in programs that use
-HTTPS_PROXY.
+Works in any header and anywhere in the URL, whatever the site calls it, in
+programs that use HTTPS_PROXY. Not in the request's body, nor in fields that
+hold content (a title, a message, file metadata).
 ";
 
 /// `smk COMMAND --help`. None for a command without help of its own.
