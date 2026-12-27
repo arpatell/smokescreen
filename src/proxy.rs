@@ -3,12 +3,13 @@
 //! - Traffic to sites that no key belongs to passes straight through, still
 //!   encrypted end to end; smk never sees inside it.
 //! - For a site a key belongs to, smk ends the program's TLS with a certificate
-//!   from its own local authority, swaps `smk:NAME` for the real key in
-//!   credential headers, and opens its own verified TLS connection (post-quantum
+//!   from its own local authority, swaps `smk:NAME` for the real key where
+//!   that key may go, and opens its own verified TLS connection (post-quantum
 //!   key exchange first) to the real site.
 //! - A key is only ever added to requests for its own sites, only in
-//!   credential headers and URL parameters, and only when the Host header
-//!   matches the site the connection was opened to.
+//!   the standard credential headers and URL parameters or a place the user
+//!   approved for that key (see `spots`), never in a body, and only when the
+//!   Host header matches the site the connection was opened to.
 //! - Requests on those connections are parsed strictly: anything a site could
 //!   read differently (two lengths, stray line breaks, odd encodings) is
 //!   refused, so a key can never end up inside what the site takes as data.
@@ -375,7 +376,7 @@ fn connect(
         down2.close();
         up2.close();
     });
-    let _ = relay_requests(&down, &up, &host, &keys, &queue);
+    let _ = relay_requests(&down, &up, &host, &keys, &queue, safe);
     up.close();
     let _ = responses.join();
     Ok(())
@@ -386,9 +387,17 @@ fn connect(
 pub struct Key {
     pub name: String,
     pub value: Zeroizing<String>,
+    /// Places it may go at this site besides the standard ones (see `spots`).
+    pub spots: Vec<String>,
 }
 
-/// Header names that carry credentials. Keys are only swapped into these:
+impl Key {
+    fn may_go(&self, spot: &str) -> bool {
+        self.spots.iter().any(|s| s == spot)
+    }
+}
+
+/// Header names that carry credentials. Every key may go into these:
 /// `Authorization`, the common API key headers, and a vendor's own
 /// (`X-Goog-Api-Key`, `DD-API-KEY`, `X-Shopify-Access-Token`).
 pub fn credential_header(name: &str) -> bool {
@@ -455,13 +464,12 @@ fn header_safe(v: &str) -> bool {
 
 /// Swap placeholders in one header value. Handles `Basic base64(user:pass)`.
 pub fn substitute(name: &str, value: &str, keys: &[Key]) -> Option<String> {
-    if !credential_header(name) {
-        return None;
-    }
+    let standard = credential_header(name);
+    let spot = format!("header {}", name.to_ascii_lowercase());
     let swap = |s: &str, raw: bool| -> Option<String> {
         let mut out = s.to_string();
         let mut changed = false;
-        for k in keys {
+        for k in keys.iter().filter(|k| standard || k.may_go(&spot)) {
             if raw && !header_safe(&k.value) {
                 continue;
             }
@@ -500,9 +508,116 @@ pub fn substitute(name: &str, value: &str, keys: &[Key]) -> Option<String> {
     swap(value, true)
 }
 
+/// The placeholders of `name` as they may arrive in a URL.
+fn url_placeholders(name: &str) -> [String; 3] {
+    [":", "%3A", "%3a"].map(|colon| format!("smk{colon}{name}"))
+}
+
+/// Where a key's placeholder first stands in a URL's path: where it starts and
+/// ends. Only as a whole: nothing but a `/` or the end may follow it.
+fn in_path(path: &str, name: &str) -> Option<(usize, usize)> {
+    url_placeholders(name)
+        .iter()
+        .filter_map(|ph| {
+            let at = path.find(ph.as_str())?;
+            let end = at + ph.len();
+            (end == path.len() || path[end..].starts_with('/')).then_some((at, end))
+        })
+        .min()
+}
+
+/// Swap a placeholder in a URL's path (`/v2/smk:NAME`), where exactly what
+/// comes before it was approved for that key.
+pub fn substitute_path(target: &str, keys: &[Key]) -> Option<String> {
+    let start = path_start(target);
+    let path_end = target.find(['?', '#']).unwrap_or(target.len());
+    let path = target.get(start..path_end)?;
+    let (key, at, end) = keys.iter().find_map(|k| {
+        let (at, end) = in_path(path, &k.name)?;
+        k.may_go(&format!("path {}{}", &path[..at], crate::spots::KEY))
+            .then_some((k, at, end))
+    })?;
+    // Characters a path may hold as they are stay so: some sites (Telegram)
+    // compare the key without decoding it.
+    let as_is = key
+        .value
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"-._~:@!$&'()*+,;=".contains(&b));
+    let value = if as_is {
+        key.value.clone()
+    } else {
+        url_encode(key.value.as_bytes(), true)
+    };
+    Some(format!(
+        "{}{}{}",
+        &target[..start + at],
+        *value,
+        &target[start + end..]
+    ))
+}
+
+/// Where the path starts: after `https://host` in an absolute URL.
+fn path_start(target: &str) -> usize {
+    match target.find("://") {
+        Some(i) if !target[..i].contains(['/', '?', '#']) => target[i + 3..]
+            .find(['/', '?', '#'])
+            .map_or(target.len(), |j| i + 3 + j),
+        _ => 0,
+    }
+}
+
+/// Places in a request where a key's placeholder stands but the key may not
+/// go: worth asking the user about. Not bodies, nor headers that describe the
+/// connection or the program.
+fn unapproved(head: &Head, keys: &[Key]) -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    let path_end = head.target.find(['?', '#']).unwrap_or(head.target.len());
+    let path = head
+        .target
+        .get(path_start(&head.target)..path_end)
+        .unwrap_or("");
+    let query = head.target[path_end..]
+        .trim_start_matches('?')
+        .split('#')
+        .next()
+        .unwrap_or("");
+    for k in keys {
+        let mut wants = Vec::new();
+        let ph = crate::vault::placeholder(&k.name);
+        for (h, v) in &head.headers {
+            let here = v.match_indices(&ph).any(|(i, _)| {
+                !v[i + ph.len()..].starts_with(|c: char| c == '_' || c.is_ascii_alphanumeric())
+            });
+            if here {
+                wants.push(crate::spots::header(h));
+            }
+        }
+        for (n, v) in query.split('&').filter_map(|p| p.split_once('=')) {
+            if url_placeholders(&k.name).iter().any(|p| p == v) {
+                wants.push(crate::spots::param(n));
+            }
+        }
+        if let Some((at, _)) = in_path(path, &k.name) {
+            wants.push(crate::spots::path(&format!(
+                "{}{}",
+                &path[..at],
+                crate::spots::KEY
+            )));
+        }
+        // An error: a place no key can go. None: a standard one.
+        for spot in wants.into_iter().flatten().flatten() {
+            if !k.may_go(&spot) {
+                found.push((k.name.clone(), spot));
+            }
+        }
+    }
+    found
+}
+
 /// Swap a placeholder that is the whole value of a credential URL parameter,
-/// like `?api-key=smk:NAME`. Some APIs (Helius RPC) only take keys in the
-/// URL. The placeholder may arrive with its colon percent-encoded.
+/// like `?api-key=smk:NAME`, or of one approved for that key. Some APIs
+/// (Helius RPC) only take keys in the URL. The placeholder may arrive with
+/// its colon percent-encoded.
 pub fn substitute_query(target: &str, keys: &[Key]) -> Option<String> {
     let (path, query) = target.split_once('?')?;
     let (query, frag) = match query.split_once('#') {
@@ -516,14 +631,12 @@ pub fn substitute_query(target: &str, keys: &[Key]) -> Option<String> {
             let Some((k, v)) = pair.split_once('=') else {
                 return pair.to_string();
             };
-            if !credential_param(k) {
-                return pair.to_string();
-            }
-            let v_plain = v.replace("%3A", ":").replace("%3a", ":");
-            match keys
-                .iter()
-                .find(|key| crate::vault::placeholder(&key.name) == v_plain)
-            {
+            let standard = credential_param(k);
+            let spot = format!("param {k}");
+            match keys.iter().find(|key| {
+                (standard || key.may_go(&spot))
+                    && url_placeholders(&key.name).iter().any(|p| p == v)
+            }) {
                 Some(key) => {
                     changed = true;
                     format!("{k}={}", *url_encode(key.value.as_bytes(), true))
@@ -595,7 +708,15 @@ fn request_framing(head: &Head) -> io::Result<Option<u64>> {
     }
 }
 
-fn relay_requests(down: &Tls, up: &Tls, host: &str, keys: &[Key], queue: &Queue) -> io::Result<()> {
+fn relay_requests(
+    down: &Tls,
+    up: &Tls,
+    host: &str,
+    keys: &[Key],
+    queue: &Queue,
+    safe: &Safe,
+) -> io::Result<()> {
+    let mut keys = keys.to_vec();
     let mut reader = TlsReader { tls: down.clone() };
     let mut carry = std::mem::take(&mut *down.pending.lock().unwrap());
     loop {
@@ -616,11 +737,24 @@ fn relay_requests(down: &Tls, up: &Tls, host: &str, keys: &[Key], queue: &Queue)
             head.get("host").map(host_of).unwrap_or_default()
         };
         if named == host {
-            if let Some(t) = substitute_query(&head.target, keys) {
-                head.target = t;
+            if !unapproved(&head, &keys).is_empty() {
+                // Maybe allowed since this connection was opened.
+                for k in keys.iter_mut() {
+                    k.spots = safe.spots_for(&k.name, host);
+                }
+                for (name, spot) in unapproved(&head, &keys) {
+                    let host = host.to_string();
+                    safe.ask(crate::safe::Ask { name, host, spot });
+                }
+            }
+            for swap in [substitute_path, substitute_query] {
+                if let Some(t) = swap(&head.target, &keys) {
+                    head.target.zeroize();
+                    head.target = t;
+                }
             }
             for (k, v) in head.headers.iter_mut() {
-                if let Some(new) = substitute(k, v, keys) {
+                if let Some(new) = substitute(k, v, &keys) {
                     v.zeroize();
                     *v = new;
                 }
@@ -1447,7 +1581,106 @@ mod tests {
         Key {
             name: name.into(),
             value: Zeroizing::new(value.into()),
+            spots: Vec::new(),
         }
+    }
+
+    fn request(target: &str, headers: &[(&str, &str)]) -> Head {
+        Head {
+            method: "GET".into(),
+            target: target.into(),
+            version: "HTTP/1.1".into(),
+            headers: headers
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        }
+    }
+
+    /// A key goes to the exact places approved for it, and nowhere else.
+    #[test]
+    fn keys_go_only_where_approved() {
+        let mut k = keys();
+        let api = |k: &[Key]| substitute("api_key", "smk:HELIOS_API_KEY", k);
+        let path = |t: &str, k: &[Key]| substitute_path(t, k);
+        assert!(api(&k).is_none() && path("/v2/smk:HELIOS_API_KEY", &k).is_none());
+        k[0].spots = vec![
+            "header api_key".into(),
+            "param appid".into(),
+            "path /v2/{key}".into(),
+        ];
+        assert_eq!(api(&k).unwrap(), "hk-REAL-123");
+        assert!(substitute("API_KEY", "smk:HELIOS_API_KEY", &k).is_some());
+        assert_eq!(
+            substitute_query("/?q=1&appid=smk%3AHELIOS_API_KEY", &k).unwrap(),
+            "/?q=1&appid=hk-REAL-123"
+        );
+        for (from, to) in [
+            ("/v2/smk:HELIOS_API_KEY", "/v2/hk-REAL-123"),
+            ("/v2/smk%3aHELIOS_API_KEY/a?b=c", "/v2/hk-REAL-123/a?b=c"),
+            (
+                "https://a.com/v2/smk:HELIOS_API_KEY#x",
+                "https://a.com/v2/hk-REAL-123#x",
+            ),
+        ] {
+            assert_eq!(path(from, &k).unwrap(), to);
+        }
+        // Any other place, a longer name, or another key: untouched.
+        for t in [
+            "/files/smk:HELIOS_API_KEY",
+            "/files/v2/smk:HELIOS_API_KEY",
+            "/v2/x/smk:HELIOS_API_KEY",
+            "/v2/smk:HELIOS_API_KEY_2",
+            "/v2/smk:HELIOS_API_KEY.txt",
+            "/v2/smk:PASS",
+            "/x?y=/v2/smk:HELIOS_API_KEY",
+        ] {
+            assert!(path(t, &k).is_none(), "{t}");
+        }
+        assert!(substitute("title", "smk:HELIOS_API_KEY", &k).is_none());
+        assert!(substitute("api_key", "smk:PASS", &k).is_none());
+        assert!(substitute_query("/?AppId=smk:HELIOS_API_KEY", &k).is_none());
+        // Percent-encoded only if the path can't hold it as it is.
+        k[1].spots = vec!["path /bot{key}".into()];
+        assert_eq!(
+            path("/botsmk:PASS/getMe", &k).unwrap(),
+            "/botp%40ss-word%2F9/getMe"
+        );
+        k[1].value = Zeroizing::new("123:AAbb".into());
+        assert_eq!(path("/botsmk:PASS/x", &k).unwrap(), "/bot123:AAbb/x");
+    }
+
+    #[test]
+    fn asks_only_about_places_a_key_could_go() {
+        let mut k = keys();
+        let ask = |t: &str, h: &[(&str, &str)], k: &[Key]| -> Vec<String> {
+            unapproved(&request(t, h), k)
+                .into_iter()
+                .map(|(n, s)| format!("{n} {s}"))
+                .collect()
+        };
+        let api = [("Api_Key", "smk:HELIOS_API_KEY")];
+        assert_eq!(ask("/", &api, &k), ["HELIOS_API_KEY header api_key"]);
+        assert_eq!(
+            ask("/files/smk:PASS?appid=smk%3APASS&b", &[], &k),
+            ["PASS param appid", "PASS path /files/{key}"]
+        );
+        // Standard places, a longer name, and headers no key goes in.
+        assert!(
+            ask(
+                "/?token=smk:PASS",
+                &[
+                    ("Authorization", "Bearer smk:PASS"),
+                    ("x-note", "smk:PASS_2"),
+                    ("User-Agent", "smk:PASS"),
+                    ("Referer", "https://a.com/smk:PASS"),
+                ],
+                &k
+            )
+            .is_empty()
+        );
+        k[0].spots = vec!["header api_key".into()];
+        assert!(ask("/", &api, &k).is_empty());
     }
 
     fn keys() -> Vec<Key> {

@@ -5,7 +5,8 @@
 //! only place the passphrase is ever typed.
 
 use crate::platform;
-use crate::safe::{Safe, UiEvent};
+use crate::safe::{Ask, Safe, UiEvent};
+use crate::spots;
 use crate::vault::{self, Vault};
 use age::secrecy::SecretString;
 use std::collections::HashMap;
@@ -107,6 +108,8 @@ enum A {
     /// RENEW on one certificate's row (its first domain).
     RenewCert(String),
     RemoveOldCerts,
+    /// The answer to a program putting a key in a new place.
+    Answer(Ask, bool),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -133,6 +136,7 @@ enum Edit {
 struct Row {
     name: String,
     sites: Vec<String>,
+    spots: Vec<String>,
     updated: String,
     tampered: bool,
 }
@@ -401,6 +405,8 @@ struct App {
     focus: Option<F>,
     show_value: bool,
     revealed: Option<(String, Zeroizing<String>, Instant)>,
+    /// The question on screen, and since when.
+    asked: Option<(Ask, Instant)>,
     edit: Option<Edit>,
     message: (String, bool),
     message_at: Instant,
@@ -466,6 +472,7 @@ pub fn run(safe: Arc<Safe>) -> vault::Result<()> {
         focus: None,
         show_value: false,
         revealed: None,
+        asked: None,
         edit: None,
         message: (String::new(), false),
         message_at: Instant::now(),
@@ -516,6 +523,7 @@ impl App {
                     .map(|(n, e)| Row {
                         name: n.clone(),
                         sites: e.hosts.clone(),
+                        spots: e.spots.clone(),
                         updated: if e.pending {
                             "NO VALUE".into()
                         } else {
@@ -729,7 +737,7 @@ impl App {
                     .rows
                     .iter()
                     .find(|r| r.name == name)
-                    .map(|r| r.sites.join(", "))
+                    .map(|r| [r.sites.clone(), r.spots.clone()].concat().join(", "))
                     .unwrap_or_default();
                 self.fields.insert(F::Edit, Zeroizing::new(current));
                 self.edit = Some(Edit::Sites(name));
@@ -762,13 +770,15 @@ impl App {
                             return self.say("EMPTY VALUE", true);
                         }
                         self.safe
-                            .replace(n, Some(&v), None)
+                            .replace(n, Some(&v), None, None)
                             .map(|_| saved("ROTATED", n, &v))
                     }
                     Edit::Sites(n) => {
                         let s = self.take(F::Edit);
-                        self.safe
-                            .replace(n, None, Some(std::slice::from_ref(&*s)))
+                        spots::split_sites(std::slice::from_ref(&*s))
+                            .and_then(|(hosts, spots)| {
+                                self.safe.replace(n, None, Some(&hosts), Some(&spots))
+                            })
                             .map(|_| format!("SITES SET FOR {n}"))
                     }
                     Edit::Delete(n) => self.safe.delete(n).map(|_| format!("DELETED {n}")),
@@ -823,8 +833,11 @@ impl App {
                 if value.is_empty() {
                     return self.say("EMPTY VALUE", true);
                 }
-                let mut sites = vec![sites_text];
-                if sites[0].trim().is_empty() {
+                let (mut sites, spots) = match spots::split_sites(&[sites_text]) {
+                    Ok(s) => s,
+                    Err(e) => return self.say(e, true),
+                };
+                if sites.is_empty() {
                     sites = vault::default_hosts(&name);
                 }
                 let exists = self.rows.iter().any(|r| r.name == name);
@@ -832,10 +845,11 @@ impl App {
                     self.safe.replace(
                         &name,
                         Some(&value),
-                        if sites.is_empty() { None } else { Some(&sites) },
+                        (!sites.is_empty()).then_some(&sites[..]),
+                        (!spots.is_empty()).then_some(&spots[..]),
                     )
                 } else {
-                    self.safe.add(&name, &value, &sites).map(|_| ())
+                    self.safe.add(&name, &value, &sites, &spots).map(|_| ())
                 };
                 match result {
                     Ok(()) => {
@@ -885,6 +899,25 @@ impl App {
                 });
                 self.edit = None;
                 self.say("REMOVING OLD CERTIFICATES FROM WINDOWS", false);
+            }
+            A::Answer(ask, allow) => {
+                // Only the question that has been on screen long enough to
+                // read: a click meant for what was there before doesn't count.
+                let read = self
+                    .asked
+                    .as_ref()
+                    .is_some_and(|(a, t)| *a == ask && t.elapsed() >= Duration::from_secs(1));
+                if !read {
+                    return;
+                }
+                match self.safe.answer(&ask, allow) {
+                    Ok(()) => {
+                        self.load_rows();
+                        let done = if allow { "ALLOWED" } else { "DENIED" };
+                        self.say(format!("{done} FOR {}", ask.name), false);
+                    }
+                    Err(e) => self.say(e, true),
+                }
             }
             A::Pause => {
                 self.safe.pause();
@@ -983,6 +1016,14 @@ impl App {
     }
 
     fn key(&mut self, ev: &KeyEvent) {
+        // A question is up: only the mouse answers it. Escape closes the
+        // window, which leaves it open.
+        if self.asked.is_some() {
+            if ev.logical_key == Key::Named(NamedKey::Escape) {
+                self.hide();
+            }
+            return;
+        }
         match &ev.logical_key {
             Key::Named(NamedKey::Enter) => self.submit(),
             Key::Named(NamedKey::Tab) => {
@@ -1046,6 +1087,10 @@ impl App {
     }
 
     fn draw(&mut self) {
+        let ask = self.session.then(|| self.safe.next_ask()).flatten();
+        if self.asked.as_ref().map(|(a, _)| a) != ask.as_ref() {
+            self.asked = ask.map(|a| (a, Instant::now()));
+        }
         let (Some(window), Some(surface)) = (self.window.clone(), self.surface.as_mut()) else {
             return;
         };
@@ -1265,7 +1310,7 @@ impl App {
                         } else if r.sites.is_empty() {
                             "NO SITE - NEVER SENT".to_string()
                         } else {
-                            r.sites.join("  ")
+                            [r.sites.clone(), r.spots.clone()].concat().join("  ")
                         };
                         let sites = p.fit(true, 13.0, 0.0, upd_x - sites_x - 16.0, &sites);
                         p.text(
@@ -1668,6 +1713,50 @@ impl App {
                     p.text(false, 15.0, 2.0, mx + 38.0, by + 14.0, WHITE, &msg);
                 }
             }
+            if let Some((ask, _)) = self.asked.clone() {
+                p.hits.clear();
+                p.buttons.clear();
+                p.dim();
+                let mw = (lw - 96.0).min(720.0);
+                let (tx, tw) = ((lw - mw) / 2.0 + 28.0, mw - 56.0);
+                // Never cut off: the whole place is what you decide on.
+                let texts = [
+                    ("KEY", ask.name.clone()),
+                    ("SITE", ask.host.clone()),
+                    ("PLACE", spots::describe(&ask.spot)),
+                ]
+                .map(|(label, t)| (label, wrap(&t, (tw / 9.6) as usize)));
+                let n: usize = texts.iter().map(|(_, lines)| lines.len()).sum();
+                let mh = 274.0 + n as f32 * 22.0;
+                let my = ((lh - mh) / 2.0).max(8.0);
+                p.rect(tx - 34.0, my - 6.0, mw + 12.0, mh + 12.0, 0x1b1d20);
+                p.rect(tx - 28.0, my, mw, mh, BOARD);
+                p.frame(tx - 28.0, my, mw, mh, EDGE);
+                let mut y = my + 24.0;
+                p.text(false, 22.0, 4.0, tx, y, WHITE, "NEW PLACE FOR A KEY");
+                y += 50.0;
+                for (label, lines) in texts {
+                    p.label(tx, y, label);
+                    y += 18.0;
+                    for line in &lines {
+                        p.text(true, 15.0, 0.0, tx, y, WHITE, line);
+                        y += 22.0;
+                    }
+                    y += 12.0;
+                }
+                for line in [
+                    "A program wants this key sent there. Allow it only if the",
+                    "site's docs say the key goes there. If not sure, deny.",
+                ] {
+                    p.text(true, 13.0, 0.0, tx, y, LIGHT, line);
+                    y += 20.0;
+                }
+                let by = my + mh - 60.0;
+                let bx = tx + tw - 130.0;
+                let no = A::Answer(ask.clone(), false);
+                p.button(bx - 140.0, by, 130.0, 44.0, "DENY", 0, no);
+                p.button(bx, by, 130.0, 44.0, "ALLOW", 1, A::Answer(ask, true));
+            }
         }
         self.hits = hits;
         self.buttons = buttons;
@@ -1777,6 +1866,9 @@ impl ApplicationHandler<UiEvent> for App {
                     self.focus = Some(F::Pass);
                     self.reason = reason;
                     self.show(el);
+                } else if let Some(w) = &self.window {
+                    // Already open: a new question shows by itself.
+                    w.request_redraw();
                 }
             }
             UiEvent::Tick => {}

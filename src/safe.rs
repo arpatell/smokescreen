@@ -4,7 +4,8 @@
 
 use crate::platform;
 use crate::proxy::{self, Head, Key};
-use crate::vault::{self, CaEntry, Result, Vault};
+use crate::spots;
+use crate::vault::{self, CaEntry, Result, Secret, Vault};
 use age::secrecy::SecretString;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -22,8 +23,7 @@ const PROBE_LIMIT: u32 = 3;
 
 pub struct Unlocked {
     pub identity: age::pq::Identity,
-    /// name -> (value, sites)
-    pub keys: HashMap<String, (Zeroizing<String>, Vec<String>)>,
+    pub keys: HashMap<String, Secret>,
     cas: Vec<Ca>,
 }
 
@@ -74,6 +74,19 @@ fn covers(domain: &str, host: &str) -> bool {
             .is_some_and(|rest| rest.ends_with('.'))
 }
 
+/// A program put a key's placeholder somewhere the key isn't approved for.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct Ask {
+    pub name: String,
+    /// The site the request was for.
+    pub host: String,
+    /// `header NAME`, `param NAME` or `path /v2/{key}` (see `spots`).
+    pub spot: String,
+}
+
+/// More than this many questions waiting for you: further ones are dropped.
+const MAX_ASKS: usize = 10;
+
 pub struct State {
     pub unlocked: Option<Unlocked>,
     /// Keys whose name or sites were edited outside smk. Never sent anywhere.
@@ -94,6 +107,11 @@ pub struct State {
     /// Keys no longer sent anywhere until the passphrase is typed again,
     /// because something kept probing them.
     suspended: HashSet<String>,
+    /// New places programs tried to put keys, waiting for your ALLOW or DENY,
+    /// and when the window last came up for each.
+    asks: Vec<(Ask, Instant)>,
+    /// Those you denied: not asked again while the safe runs.
+    denied: HashSet<Ask>,
 }
 
 pub enum UiEvent {
@@ -146,6 +164,8 @@ impl Safe {
                 passthrough: HashSet::new(),
                 probes: HashMap::new(),
                 suspended: HashSet::new(),
+                asks: Vec::new(),
+                denied: HashSet::new(),
             }),
             ui: Mutex::new(None),
             trusted: Mutex::new(None),
@@ -179,14 +199,15 @@ impl Safe {
                     .iter()
                     // A short value is kept but not sent: its echoes could
                     // not be masked reliably.
-                    .filter(|(n, (v, hosts))| {
+                    .filter(|(n, k)| {
                         !st.suspended.contains(*n)
-                            && v.chars().count() >= vault::MIN_VALUE
-                            && hosts.iter().any(|p| vault::host_matches(p, host))
+                            && k.value.chars().count() >= vault::MIN_VALUE
+                            && k.hosts.iter().any(|p| vault::host_matches(p, host))
                     })
-                    .map(|(n, (v, _))| Key {
+                    .map(|(n, k)| Key {
                         name: n.clone(),
-                        value: v.clone(),
+                        value: k.value.clone(),
+                        spots: spots::for_host(&k.spots, host),
                     })
                     .collect();
                 (!keys.is_empty()).then_some(keys)
@@ -212,6 +233,67 @@ impl Safe {
                 None
             }
         }
+    }
+
+    /// The places `name` may go now in requests to `host`: you may have
+    /// allowed one since the connection was opened.
+    pub fn spots_for(&self, name: &str, host: &str) -> Vec<String> {
+        let st = self.state.lock().unwrap();
+        st.unlocked
+            .as_ref()
+            .and_then(|u| u.keys.get(name))
+            .map(|k| spots::for_host(&k.spots, host))
+            .unwrap_or_default()
+    }
+
+    /// Bring up the window to ask whether a key may go in a new place. The
+    /// request itself goes on with only the placeholder.
+    pub fn ask(&self, ask: Ask) {
+        let mut st = self.state.lock().unwrap();
+        if st.denied.contains(&ask) {
+            return;
+        }
+        let full = st.asks.len() >= MAX_ASKS;
+        match st.asks.iter_mut().find(|(a, _)| *a == ask) {
+            Some((_, at)) if at.elapsed() < Duration::from_secs(120) => return,
+            Some((_, at)) => *at = Instant::now(),
+            None if full => return,
+            None => st.asks.push((ask.clone(), Instant::now())),
+        }
+        drop(st);
+        self.notify(UiEvent::Prompt {
+            reason: format!("{} NEEDS YOUR OK", ask.name),
+        });
+    }
+
+    /// The question to show in the window, oldest first.
+    pub fn next_ask(&self) -> Option<Ask> {
+        let st = self.state.lock().unwrap();
+        st.asks.first().map(|(a, _)| a.clone())
+    }
+
+    /// Your answer, from the window. Allowing adds exactly that place, for
+    /// that key and site, to its sealed record.
+    pub fn answer(&self, ask: &Ask, allow: bool) -> Result<()> {
+        if allow {
+            let mut spots = {
+                let st = self.state.lock().unwrap();
+                let u = st.unlocked.as_ref().ok_or("locked")?;
+                let k = u
+                    .keys
+                    .get(&ask.name)
+                    .ok_or_else(|| format!("{} is gone", ask.name))?;
+                k.spots.clone()
+            };
+            spots.push(format!("{} on {}", ask.spot, ask.host));
+            self.replace(&ask.name, None, None, Some(&spots))?;
+        }
+        let mut st = self.state.lock().unwrap();
+        st.asks.retain(|(a, _)| a != ask);
+        if !allow {
+            st.denied.insert(ask.clone());
+        }
+        Ok(())
     }
 
     /// A program refused smk's certificate for `host` (it doesn't use the
@@ -298,7 +380,7 @@ impl Safe {
         for name in v.secrets.keys().cloned().collect::<Vec<_>>() {
             match v.open(&identity, &name) {
                 Ok(s) => {
-                    keys.insert(name, (s.value, s.hosts));
+                    keys.insert(name, s);
                 }
                 Err(_) => tampered.push(name),
             }
@@ -389,19 +471,26 @@ impl Safe {
     /// Add a new key, or fill in the value of one set up with only its sites
     /// (`smk NAME "site"`, then `smk NAME "value"`). Never replaces a value:
     /// that needs your approval in the window. Returns the key's sites.
-    pub fn add(&self, name: &str, value: &str, hosts: &[String]) -> Result<Vec<String>> {
+    pub fn add(
+        &self,
+        name: &str,
+        value: &str,
+        hosts: &[String],
+        spots: &[String],
+    ) -> Result<Vec<String>> {
         check_name(name)?;
         let given = vault::normalize_hosts(hosts)?;
-        let (made, hosts) = {
+        let (made, key) = {
             let _lock = vault::Lock::acquire()?;
             let mut v = Vault::load()?;
             no_case_twin(&v, name)?;
-            let hosts = match v.secrets.get(name) {
+            let given = (given, spots.to_vec());
+            let (hosts, spots) = match v.secrets.get(name) {
                 None => given,
                 Some(e) if !e.pending => return Err(already(name)),
                 // vault.json says it waits for a value; the sealed record decides.
                 Some(_) => match self.pending_sites(name)? {
-                    Some(sites) if given.is_empty() => sites,
+                    Some(set_up) if given.0.is_empty() => set_up,
                     Some(_) => given,
                     None => return Err(already(name)),
                 },
@@ -412,16 +501,21 @@ impl Safe {
                 ));
             }
             self.check_recipient(&v)?;
-            v.put(name, value, &hosts)?;
+            let spots = spots::settle(&hosts, &spots)?;
+            v.put(name, value, &hosts, &spots)?;
             let made = cover(&mut v, &hosts)?;
             v.save()?;
-            (made, hosts)
+            let value = Zeroizing::new(value.to_string());
+            let key = Secret {
+                value,
+                hosts,
+                spots,
+            };
+            (made, key)
         };
+        let hosts = key.hosts.clone();
         if let Some(u) = self.state.lock().unwrap().unlocked.as_mut() {
-            u.keys.insert(
-                name.to_string(),
-                (Zeroizing::new(value.to_string()), hosts.clone()),
-            );
+            u.keys.insert(name.to_string(), key);
         }
         self.adopt(made)?;
         sync_env();
@@ -433,9 +527,10 @@ impl Safe {
     /// later (`smk NAME "site"`). Agents can do this; only whoever has the
     /// value can fill it in. The sites of a key still without a value may be
     /// set again; a key with a value needs the window for that.
-    pub fn declare(&self, name: &str, hosts: &[String]) -> Result<Vec<String>> {
+    pub fn declare(&self, name: &str, hosts: &[String], spots: &[String]) -> Result<Vec<String>> {
         check_name(name)?;
         let hosts = vault::normalize_hosts(hosts)?;
+        let spots = spots::settle(&hosts, spots)?;
         if hosts.is_empty() {
             return Err(format!("{name} needs a site (like api.example.com)"));
         }
@@ -451,16 +546,18 @@ impl Safe {
                 ));
             }
             self.check_recipient(&v)?;
-            v.put_pending(name, &hosts)?;
+            v.put_pending(name, &hosts, &spots)?;
             let made = cover(&mut v, &hosts)?;
             v.save()?;
             made
         };
         if let Some(u) = self.state.lock().unwrap().unlocked.as_mut() {
-            u.keys.insert(
-                name.to_string(),
-                (Zeroizing::new(String::new()), hosts.clone()),
-            );
+            let key = Secret {
+                hosts: hosts.clone(),
+                spots,
+                ..Secret::default()
+            };
+            u.keys.insert(name.to_string(), key);
         }
         self.adopt(made)?;
         sync_env();
@@ -468,16 +565,17 @@ impl Safe {
         Ok(hosts)
     }
 
-    /// The sites of a key that has no value yet, from its sealed record, or
-    /// None if it has a value. Needs the safe unlocked to know.
-    fn pending_sites(&self, name: &str) -> Result<Option<Vec<String>>> {
+    /// The sites and spots of a key that has no value yet, from its sealed
+    /// record, or None if it has a value. Needs the safe unlocked to know.
+    #[allow(clippy::type_complexity)]
+    fn pending_sites(&self, name: &str) -> Result<Option<(Vec<String>, Vec<String>)>> {
         let st = self.state.lock().unwrap();
         match &st.unlocked {
             Some(u) => Ok(u
                 .keys
                 .get(name)
-                .filter(|(v, _)| v.is_empty())
-                .map(|(_, h)| h.clone())),
+                .filter(|k| k.value.is_empty())
+                .map(|k| (k.hosts.clone(), k.spots.clone()))),
             None => {
                 drop(st);
                 self.notify(UiEvent::Prompt {
@@ -603,40 +701,53 @@ impl Safe {
         }
     }
 
-    /// Replace a key's value and/or sites. Only called from the approval window.
-    pub fn replace(&self, name: &str, value: Option<&str>, hosts: Option<&[String]>) -> Result<()> {
+    /// Replace a key's value, sites and/or spots. Only called from the
+    /// approval window.
+    pub fn replace(
+        &self,
+        name: &str,
+        value: Option<&str>,
+        hosts: Option<&[String]>,
+        spots: Option<&[String]>,
+    ) -> Result<()> {
         let mut st = self.state.lock().unwrap();
         let u = st.unlocked.as_mut().ok_or("locked")?;
         let _lock = vault::Lock::acquire()?;
         let mut v = Vault::load()?;
         let current = u.keys.get(name).cloned();
-        let (old_value, old_hosts) = match current {
+        let old = match current {
             Some(c) => c,
             None if v.secrets.contains_key(name) => {
                 return Err(format!("{name} {}", vault::TAMPERED));
             }
-            None => (Zeroizing::new(String::new()), Vec::new()),
+            None => Secret::default(),
         };
         let value = match value {
             Some(v) => Zeroizing::new(v.to_string()),
-            None => old_value,
+            None => old.value,
         };
         let hosts = match hosts {
             Some(h) => vault::normalize_hosts(h)?,
-            None => old_hosts,
+            None => old.hosts,
         };
         if hosts.is_empty() {
             return Err(format!("{name} needs a site first (SITES)"));
         }
+        let spots = spots::settle(&hosts, spots.unwrap_or(&old.spots))?;
         self.check_recipient(&v)?;
         if value.is_empty() {
-            v.put_pending(name, &hosts)?;
+            v.put_pending(name, &hosts, &spots)?;
         } else {
-            v.put(name, &value, &hosts)?;
+            v.put(name, &value, &hosts, &spots)?;
         }
         let made = cover(&mut v, &hosts)?;
         v.save()?;
-        u.keys.insert(name.to_string(), (value, hosts));
+        let key = Secret {
+            value,
+            hosts,
+            spots,
+        };
+        u.keys.insert(name.to_string(), key);
         st.tampered.retain(|n| n != name);
         st.suspended.remove(name);
         st.probes.remove(name);
@@ -658,6 +769,7 @@ impl Safe {
             u.keys.remove(name);
         }
         st.tampered.retain(|n| n != name);
+        st.asks.retain(|(a, _)| a.name != name);
         drop(st);
         sync_env();
         Ok(())
@@ -668,7 +780,7 @@ impl Safe {
         let u = st.unlocked.as_ref().ok_or("locked")?;
         u.keys
             .get(name)
-            .map(|(v, _)| v.clone())
+            .map(|k| k.value.clone())
             .ok_or_else(|| format!("{name} cannot be opened"))
     }
 
@@ -1127,9 +1239,8 @@ pub fn control(
 
 fn route(safe: &Arc<Safe>, method: &str, path: &str, body: &Value) -> (u16, Value) {
     let s = |k: &str| body[k].as_str().unwrap_or("").to_string();
-    let hosts = |b: &Value| -> Vec<String> {
-        b["hosts"]
-            .as_array()
+    let texts = |b: &Value, k: &str| -> Vec<String> {
+        b[k].as_array()
             .map(|a| {
                 a.iter()
                     .filter_map(|h| h.as_str().map(str::to_string))
@@ -1149,7 +1260,11 @@ fn route(safe: &Arc<Safe>, method: &str, path: &str, body: &Value) -> (u16, Valu
         ),
         ("GET", "/smk/list") => match Vault::load() {
             Ok(v) => {
-                let tampered = safe.state.lock().unwrap().tampered.clone();
+                let (tampered, asks) = {
+                    let st = safe.state.lock().unwrap();
+                    let asks: Vec<Ask> = st.asks.iter().map(|(a, _)| a.clone()).collect();
+                    (st.tampered.clone(), asks)
+                };
                 let keys: Vec<Value> = v
                     .secrets
                     .iter()
@@ -1157,6 +1272,12 @@ fn route(safe: &Arc<Safe>, method: &str, path: &str, body: &Value) -> (u16, Valu
                         json!({
                             "name": n,
                             "sites": e.hosts,
+                            "spots": e.spots,
+                            "asks": asks
+                                .iter()
+                                .filter(|a| a.name == *n)
+                                .map(|a| format!("{} on {}", a.spot, a.host))
+                                .collect::<Vec<_>>(),
                             "updated": vault::date(e.updated),
                             "pending": e.pending,
                             "tampered": tampered.contains(n),
@@ -1167,11 +1288,18 @@ fn route(safe: &Arc<Safe>, method: &str, path: &str, body: &Value) -> (u16, Valu
             }
             Err(e) => err_json(404, &e),
         },
-        ("POST", "/smk/declare") => match safe.declare(&s("name"), &hosts(body)) {
-            Ok(sites) => (201, json!({ "declared": s("name"), "sites": sites })),
-            Err(e) => err_json(400, &e),
-        },
-        ("POST", "/smk/add") => match safe.add(&s("name"), &s("value"), &hosts(body)) {
+        ("POST", "/smk/declare") => {
+            match safe.declare(&s("name"), &texts(body, "hosts"), &texts(body, "spots")) {
+                Ok(sites) => (201, json!({ "declared": s("name"), "sites": sites })),
+                Err(e) => err_json(400, &e),
+            }
+        }
+        ("POST", "/smk/add") => match safe.add(
+            &s("name"),
+            &s("value"),
+            &texts(body, "hosts"),
+            &texts(body, "spots"),
+        ) {
             Ok(sites) => (201, json!({ "added": s("name"), "sites": sites })),
             Err(e) if e.contains("already in the vault") => err_json(409, &e),
             Err(e) => err_json(400, &e),
@@ -1184,11 +1312,11 @@ fn route(safe: &Arc<Safe>, method: &str, path: &str, body: &Value) -> (u16, Valu
             for item in body["items"].as_array().cloned().unwrap_or_default() {
                 let name = item["name"].as_str().unwrap_or("").to_string();
                 let value = item["value"].as_str().unwrap_or("");
-                let mut sites = hosts(&item);
+                let mut sites = texts(&item, "hosts");
                 if sites.is_empty() {
                     sites = vault::default_hosts(&name);
                 }
-                match safe.add(&name, value, &sites) {
+                match safe.add(&name, value, &sites, &[]) {
                     Ok(_) => {
                         if sites.is_empty() {
                             nosite.push(name.clone());

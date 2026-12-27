@@ -11,6 +11,7 @@ They are Windows-only so far, because they drive the Smokescreen window with Win
 | `certificates.py` | The per-domain certificate authorities: one per domain, RENEW and RENEW ALL in the app, nothing added to the Windows certificate store, curl and Python still work. |
 | `cert_popup.py` | The CERTIFICATES pop-up: one row per certificate, nothing cut off, scrolling, and automatic six-month renewal (shortened to 20 seconds in the test build). |
 | `confirm.py` | The `[y/N]` question when a key's value is added in a real terminal (ConPTY), and the shell-history scrub. |
+| `spots.py` | Where in a request a key may go: standard places, a header or URL place set up with the key, and the window's ALLOW and DENY for any other. |
 
 ## Run them
 

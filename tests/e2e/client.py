@@ -86,6 +86,25 @@ elif mode == 'echo':
     import requests
     r = requests.get(f'https://{sys.argv[2]}/headers', timeout=30, headers={'Authorization': 'Bearer ' + env(sys.argv[3])})
     out['auth'] = {k.lower(): v for k, v in r.json().get('headers', {}).items()}.get('authorization')
+elif mode == 'put':
+    # A key in some place: put HOST KEY header|param|path NAME|/PREFIX [again]
+    # again: wait for a line on stdin, then repeat on the same connection.
+    import requests
+    host, key, kind, name = sys.argv[2:6]
+    sess = requests.Session()
+    def put():
+        url, headers = f'https://{host}/' + ('headers' if kind == 'header' else 'anything'), {}
+        if kind == 'header': headers[name] = env(key)
+        elif kind == 'param': url += f'?{name}={env(key)}'
+        else: url = f'https://{host}{name}{env(key)}'
+        r = sess.get(url, timeout=30, headers=headers); j = r.json()
+        if kind == 'header': return {k.lower(): v for k, v in j['headers'].items()}.get(name.lower())
+        return j['args'].get(name) if kind == 'param' else j['url'].split(name)[-1]
+    out['got'] = put()
+    if sys.argv[6:] == ['again']:
+        print(json.dumps(out), flush=True)
+        sys.stdin.readline()
+        out['got'] = put()
 if mode == 'hold':
     # Use a key, then wait so the test can search this process's memory.
     import requests, time

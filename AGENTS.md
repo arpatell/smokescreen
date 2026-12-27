@@ -26,20 +26,31 @@ Smokescreen (`smk`) lets the user's programs and agents (you) use API keys by **
 
 When the user wants to use a service and hasn't added its key, set the key up with its site and let them add the value:
 
-1. Find the API's host in the service's official docs (for example `mainnet.helius-rpc.com`, `api.openai.com`). Use the host programs actually call, not the docs or dashboard site.
-2. Run `smk reserve NAME "host"`, for example `smk reserve HELIUS_API_KEY "mainnet.helius-rpc.com"`. A full URL works too (only its host is kept), and so does `*.example.com`. A key used on several hosts takes them all, in one list with commas: `smk reserve HELIUS_API_KEY "mainnet.helius-rpc.com,devnet.helius-rpc.com"`. Add `--dry-run` to check a command without changing anything. Use the name the service's docs or SDK expect. Running it again changes the sites, as long as no value has been added yet.
-3. Tell the user to paste the key in their own terminal: `smk NAME "their-key"`. It shows them the site and asks y/N before saving. Never ask them to paste it to you.
-4. `smk list` shows `NO VALUE` until they have. Once it has a value, you can't change its site; only the user can, in the window (`smk sites NAME`).
+1. Check the service's official docs for how the key is sent, **before** asking the user for anything. smk can't deliver a key that:
+   - goes in the request's body (many OAuth client secrets) or in WebSocket messages;
+   - signs requests instead of being sent (AWS access keys, webhook signing secrets);
+   - is used for anything but HTTPS on port 443 (databases, SSH, gRPC, `http://`);
+   - is used by a program that ignores `HTTPS_PROXY` or refuses a key that doesn't look right (`smk:NAME` is what it holds).
+
+   If so, tell the user that smk can't be used for this key and why. Don't have them add a key that won't work.
+2. Find the API's host in the service's official docs (for example `mainnet.helius-rpc.com`, `api.openai.com`). Use the host programs actually call, not the docs or dashboard site.
+3. Run `smk reserve NAME "host"`, for example `smk reserve HELIUS_API_KEY "mainnet.helius-rpc.com"`. A full URL works too (only its host is kept), and so does `*.example.com`. A key used on several hosts takes them all, in one list with commas: `smk reserve HELIUS_API_KEY "mainnet.helius-rpc.com,devnet.helius-rpc.com"`. Add `--dry-run` to check a command without changing anything. Use the name the service's docs or SDK expect. Running it again changes the sites, as long as no value has been added yet.
+4. If the docs put the key anywhere but `Authorization`, an `X-Api-Key`-style header or `?api_key=`-style URL parameter, say exactly where in the same command. Copy it from the docs, don't guess:
+   - another header: `smk reserve NAME "api.example.com" --header api_key`
+   - in the URL's path: `smk reserve NAME "https://api.example.com/v2/{key}"`
+   - another URL parameter: `smk reserve NAME "https://api.example.com/data?appid={key}"`
+5. Tell the user to paste the key in their own terminal: `smk NAME "their-key"`. It shows them the site (and the place, if you gave one) and asks y/N before saving. Never ask them to paste it to you.
+6. `smk list` shows `NO VALUE` until they have. Once it has a value, you can't change its site; only the user can, in the window (`smk sites NAME`).
 
 ## Use a key
 
 - See what exists: `smk list` or `smk list --json` (`[{"name", "sites", "updated", "pending", "tampered"}]`; `pending: true` means it has a site but no value yet).
 - Write code that reads the environment variable as usual (`process.env.OPENAI_API_KEY`, `os.environ["OPENAI_API_KEY"]`) and sends it in an auth header. Run the program normally; no wrapper needed.
 - In a config file or a command, write the placeholder where the key would go: `"Authorization": "Bearer smk:NAME"`.
-- The program must make HTTPS requests through `HTTPS_PROXY` (Python requests/httpx, the OpenAI and Anthropic SDKs, Node 24+ fetch and curl all do). The value it holds is the placeholder; the real key is added in auth headers and key-like URL parameters (`?api-key=smk:NAME`), only for the key's own sites.
+- The program must make HTTPS requests through `HTTPS_PROXY` (Python requests/httpx, the OpenAI and Anthropic SDKs, Node 24+ fetch and curl all do). The value it holds is the placeholder; the real key is added in the standard places and the ones set up for that key, only for the key's own sites.
 - Every key has a site. An old key listed with no site is never sent: ask the user to set one with `smk sites NAME`.
-- If a request fails with an auth error, check `smk status`: after a login the safe waits for the user's passphrase in the window, or it may be stopped (`smk start`).
-- A key is only added in `Authorization`, `X-Api-Key`-style headers (`Api-Key`, `X-<Vendor>-Api-Key`, `X-<Vendor>-Token`) or key URL parameters (`key`, `api-key`, `api_key`, `token`, `access_token`). Other headers get the placeholder as is.
+- If a request fails with an auth error, run `smk status`. After a login the safe waits for the user's passphrase in the window, or it may be stopped (`smk start`). `Not sent: ...` means you put the key in a place it isn't set up for: check that place in the API's docs. If it is right, ask the user to click ALLOW in the Smokescreen window, then send the request again. If it is wrong, tell them to click DENY.
+- Every key works in `Authorization`, `X-Api-Key`-style headers (`Api-Key`, `X-<Vendor>-Api-Key`, `X-<Vendor>-Token`) and key URL parameters (`key`, `api-key`, `api_key`, `token`, `access_token`). Anywhere else only if it was set up for that key (see above) or the user allowed it. It is never added to a request's body.
 - A 502 saying the site "sent a compressed reply" means the site ignored smk's request for an uncompressed one. Nothing to fix on your side; tell the user.
 - A value under 8 characters is saved but never sent to a site (programs can't use it). A wildcard site may not cover a public suffix (`*.github.io`, `*.co.uk`): name the exact host.
 - Use Python, Node or curl for requests that need a key. PowerShell's `Invoke-WebRequest`/`Invoke-RestMethod` and other .NET programs only trust the Windows certificate store, which smk doesn't use, so they never get the key.

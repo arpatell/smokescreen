@@ -4,6 +4,7 @@ mod history;
 mod platform;
 mod proxy;
 mod safe;
+mod spots;
 mod vault;
 mod window;
 
@@ -156,7 +157,8 @@ fn help() -> String {
   smk COMMAND --help          more about one command
 
 {SITES}
-{USING}",
+{USING}
+{LIMITS}",
         safe::VERSION
     )
 }
@@ -174,21 +176,33 @@ HTTPS to the key's site, the safe swaps in the real key on the way out. Write
 it wherever the key would go, also in a config file:
   curl -H \"Authorization: Bearer smk:ACME_API_KEY\" https://api.acme.com/v1/me
   {\"headers\": {\"Authorization\": \"Bearer smk:ACME_API_KEY\"}}
-Works in auth headers (Authorization, X-Api-Key, X-<Vendor>-Token...) and key
-URL parameters (?api-key=, ?api_key=, ?key=, ?token=), in programs that use
-HTTPS_PROXY.
+Every key works in the standard places: Authorization, X-Api-Key and
+X-<Vendor>-Token headers, and ?key=, ?api_key= and ?token= in the URL. If the
+API wants it anywhere else, say where when you set the key up:
+  smk reserve NAME \"api.acme.com\" --header api_key
+  smk reserve NAME \"https://api.acme.com/v2/{key}\"
+  smk reserve NAME \"https://api.acme.com/data?appid={key}\"
+A key put in any other place is not sent; the Smokescreen window asks first.
+";
+
+const LIMITS: &str = "\
+smk can't deliver a key (check the API's docs before asking anyone for one):
+  - in a request's body (many OAuth client secrets), or in WebSocket messages
+  - that signs requests instead of being sent (AWS keys, webhook secrets)
+  - to anything but HTTPS on port 443 (databases, SSH, gRPC, http://)
+  - from a program that ignores HTTPS_PROXY or checks the key's format itself
 ";
 
 /// `smk COMMAND --help`. None for a command without help of its own.
 fn help_for(command: &str) -> Option<String> {
     let text = match command {
         "reserve" => format!(
-            "smk reserve NAME \"site\" [--dry-run]\n\nSet up a key with only its site; its value is added later with\n`smk NAME \"value\"`. Never takes a value: anything that isn't a site is refused.\nRun it again to change the site, until the key has a value.\n\n{SITES}"
+            "smk reserve NAME \"site\" [--header NAME] [--dry-run]\n\nSet up a key with only its site; its value is added later with\n`smk NAME \"value\"`. Never takes a value: anything that isn't a site is refused.\nRun it again to change the site, until the key has a value.\n\n{SITES}\n{USING}\n{LIMITS}"
         ),
         "set" => format!(
             "smk set NAME \"value\" [\"site\"] [--dry-run]\nsmk set NAME - [\"site\"] < file\n\nAdd a key's value. Same as `smk NAME \"value\"`, but the value is never taken for a\nsite. The site can be left out if the key already has one (smk reserve) or has\na known name like OPENAI_API_KEY.\n\n{SITES}"
         ),
-        "list" | "ls" => "smk list [--json]\n\nNames, sites and dates, never values. NO VALUE: set up with its site, waiting\nfor its value. --json: [{\"name\", \"sites\", \"updated\", \"pending\", \"tampered\"}]\n".into(),
+        "list" | "ls" => "smk list [--json]\n\nNames, sites and dates, never values. NO VALUE: set up with its site, waiting\nfor its value. --json: [{\"name\", \"sites\", \"updated\", \"pending\", \"tampered\",\n\"spots\", \"asks\"}]. spots: places the key may go besides the standard ones.\nasks: places a program tried, waiting for the user in the window (smk ui).\n".into(),
         "import" => "smk import FILE... [NAME=site...] [--dry-run] [--clear]\nsmk import --find [DIR] [NAME=site...] [--dry-run] [--clear]\n\nAdd every key from dotenv files. Keys already in the vault are left alone.\n  NAME=site   the site for a name smk doesn't know\n  --find      search DIR (default: here) for dotenv files\n  --dry-run   show what would be added, change nothing\n  --clear     then replace each added value in the file with smk:NAME\n".into(),
         "reveal" => "smk reveal NAME\n\nOpens the Smokescreen window, which shows the value after your passphrase.\n".into(),
         "rotate" => "smk rotate NAME\n\nOpens the Smokescreen window to replace the value, after your passphrase.\n".into(),
@@ -201,7 +215,7 @@ fn help_for(command: &str) -> Option<String> {
         "uninstall" => "smk uninstall\n\nRemoves smk's startup entry, PATH entry, global settings and the note from\n`smk agents`. Keeps your vault.\n".into(),
         "help" | "-h" | "--help" | "version" | "-V" | "--version" => help(),
         name if vault::valid_name(name) && !name.starts_with("__") => format!(
-            "smk NAME \"value\" \"site\"      add a key (in either order)\nsmk NAME \"site\"              its site now, its value later\nsmk NAME \"value\"             the value of a key set up that way\nsmk NAME - [\"site\"] < file   the value from stdin\n  --dry-run   check it, change nothing\n\nTo say which one is meant: smk reserve NAME \"site\", smk set NAME \"value\"\n\n{SITES}\n{USING}"
+            "smk NAME \"value\" \"site\"      add a key (in either order)\nsmk NAME \"site\"              its site now, its value later\nsmk NAME \"value\"             the value of a key set up that way\nsmk NAME - [\"site\"] < file   the value from stdin\n  --dry-run   check it, change nothing\n\nTo say which one is meant: smk reserve NAME \"site\", smk set NAME \"value\"\n\n{SITES}\n{USING}\n{LIMITS}"
         ),
         _ => return None,
     };
@@ -348,7 +362,7 @@ fn add(name: &str, rest: &[String], given: Given) -> Result<()> {
         ),
     };
     let dry_run = rest.iter().any(|a| a == "--dry-run");
-    let rest: Vec<String> = rest.iter().filter(|a| *a != "--dry-run").cloned().collect();
+    let (rest, spots) = take_spots(rest)?;
     if let Some(bad) = rest.iter().find(|a| a.starts_with("--")) {
         return Err(format!("unknown option `{bad}`. {}", usage()));
     }
@@ -366,6 +380,7 @@ fn add(name: &str, rest: &[String], given: Given) -> Result<()> {
     let existing = keys.iter().find(|k| k["name"] == name);
     let has_value = existing.is_some_and(|e| e["pending"].as_bool() != Some(true));
     let given_sites = vault::normalize_hosts(&site.into_iter().collect::<Vec<_>>())?;
+    let spots = spots::settle(&given_sites, &spots)?;
     // Only a site, no value: set the key up without one.
     let Some(typed) = value else {
         let hosts = given_sites;
@@ -376,13 +391,17 @@ fn add(name: &str, rest: &[String], given: Given) -> Result<()> {
         }
         if dry_run {
             println!(
-                "Would set up {name}, sent only to {}. Nothing changed.",
-                hosts.join(", ")
+                "Would set up {name}, sent only to {}{}. Nothing changed.",
+                hosts.join(", "),
+                spots::described(&spots)
             );
             return Ok(());
         }
         need_vault()?;
-        let (code, v) = send_values("/smk/declare", &json!({ "name": name, "hosts": hosts }))?;
+        let (code, v) = send_values(
+            "/smk/declare",
+            &json!({ "name": name, "hosts": hosts, "spots": spots }),
+        )?;
         if code != 201 {
             return Err(v["error"]
                 .as_str()
@@ -390,9 +409,15 @@ fn add(name: &str, rest: &[String], given: Given) -> Result<()> {
                 .to_string());
         }
         println!(
-            "{name} will only be sent to {}. Add its value: smk {name} \"<the key>\"",
-            sites_of(&v)
+            "{name} will only be sent to {}{}. Add its value: smk {name} \"<the key>\"",
+            sites_of(&v),
+            spots::described(&spots)
         );
+        if !std::io::stdout().is_terminal() {
+            println!(
+                "Before asking the user for it, check the API's docs: smk can't put a key in a request's body, sign with it, or send it other than by HTTPS (smk reserve --help)."
+            );
+        }
         return Ok(());
     };
     if has_value {
@@ -401,25 +426,26 @@ fn add(name: &str, rest: &[String], given: Given) -> Result<()> {
         ));
     }
     let mut sites = given_sites;
-    if sites.is_empty() {
+    let mut spots = spots;
+    // The same site again: what it was set up with still holds.
+    let same = existing.is_some_and(|e| {
+        !texts_of(e, "spots").is_empty() && spots.is_empty() && texts_of(e, "sites") == sites
+    });
+    if sites.is_empty() || same {
         match existing {
-            // Waiting for its value, with the sites it was set up with (maybe
-            // by an agent): show them and ask before the key goes there. The
-            // sites you confirm are sent with the value, so a change in
+            // Waiting for its value, with the sites and spots it was set up
+            // with (maybe by an agent): show them and ask before the key goes
+            // there. What you confirm is sent with the value, so a change in
             // between can't slip in.
             Some(e) => {
-                sites = e["sites"]
-                    .as_array()
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|s| s.as_str().map(str::to_string))
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                sites = texts_of(e, "sites");
+                let given = std::mem::replace(&mut spots, texts_of(e, "spots"));
+                spots.extend(given);
+                spots = spots::settle(&sites, &spots)?;
                 if !dry_run
                     && typed != "-"
                     && std::io::stdin().is_terminal()
-                    && !confirm(name, &sites)?
+                    && !confirm(name, &sites, &spots)?
                 {
                     forget_typed(name, typed);
                     return Err(format!(
@@ -437,8 +463,9 @@ fn add(name: &str, rest: &[String], given: Given) -> Result<()> {
     }
     if dry_run {
         println!(
-            "Would add {name}, sent only to {}. Nothing changed.",
-            sites.join(", ")
+            "Would add {name}, sent only to {}{}. Nothing changed.",
+            sites.join(", "),
+            spots::described(&spots)
         );
         return Ok(());
     }
@@ -458,7 +485,7 @@ fn add(name: &str, rest: &[String], given: Given) -> Result<()> {
     }
     let (code, v) = send_values(
         "/smk/add",
-        &json!({ "name": name, "value": value, "hosts": sites }),
+        &json!({ "name": name, "value": value, "hosts": sites, "spots": spots }),
     )?;
     if code != 201 {
         return Err(v["error"]
@@ -472,12 +499,45 @@ fn add(name: &str, rest: &[String], given: Given) -> Result<()> {
             vault::MIN_VALUE
         );
     } else {
-        println!("Added {name} (sent only to {})", sites_of(&v));
+        println!(
+            "Added {name} (sent only to {}{})",
+            sites_of(&v),
+            spots::described(&spots)
+        );
     }
     if typed != "-" {
         forget_typed(name, &value);
     }
     Ok(())
+}
+
+/// Take what says where the key goes in a request out of the arguments:
+/// `--header NAME`, and `{key}` in a site's URL (which leaves the site).
+fn take_spots(args: &[String]) -> Result<(Vec<String>, Vec<String>)> {
+    let (mut rest, mut spots) = (Vec::new(), Vec::new());
+    let mut args = args.iter().filter(|a| *a != "--dry-run");
+    while let Some(a) = args.next() {
+        if a == "--header" || a.starts_with("--header=") {
+            let name = match a.split_once('=') {
+                Some((_, n)) => n,
+                None => args.next().ok_or("--header needs the header's name")?,
+            };
+            spots.extend(spots::header(name)?);
+        } else if a.contains(spots::KEY) {
+            let (hosts, found) = spots::split_sites(&[a])?;
+            // Kept with their site: there may be others in the next step.
+            for s in found {
+                spots.push(match hosts.as_slice() {
+                    [h] if !s.contains(" on ") => format!("{s} on {h}"),
+                    _ => s,
+                });
+            }
+            rest.push(hosts.join(","));
+        } else {
+            rest.push(a.clone());
+        }
+    }
+    Ok((rest, spots))
 }
 
 /// Which argument is the value and which the site (or several sites, with
@@ -553,9 +613,13 @@ fn forget_typed(name: &str, value: &str) {
     }
 }
 
-/// Ask in the terminal whether the key may go to these sites.
-fn confirm(name: &str, sites: &[String]) -> Result<bool> {
-    eprint!("Send {name} only to {}? [y/N] ", sites.join(", "));
+/// Ask in the terminal whether the key may go to these sites, and there.
+fn confirm(name: &str, sites: &[String], spots: &[String]) -> Result<bool> {
+    eprint!(
+        "Send {name} only to {}{}? [y/N] ",
+        sites.join(", "),
+        spots::described(spots)
+    );
     let _ = std::io::stderr().flush();
     let mut answer = String::new();
     std::io::stdin()
@@ -567,16 +631,32 @@ fn confirm(name: &str, sites: &[String]) -> Result<bool> {
     ))
 }
 
-fn sites_of(v: &Value) -> String {
-    v["sites"]
+fn texts_of(v: &Value, key: &str) -> Vec<String> {
+    v[key]
         .as_array()
         .map(|a| {
             a.iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join(", ")
+                .filter_map(|s| s.as_str().map(str::to_string))
+                .collect()
         })
         .unwrap_or_default()
+}
+
+fn sites_of(v: &Value) -> String {
+    texts_of(v, "sites").join(", ")
+}
+
+/// Keys a program tried to put in a new place, waiting for the user.
+fn print_asks(keys: &[Value]) {
+    for k in keys {
+        for a in texts_of(k, "asks") {
+            println!(
+                "Not sent: {} {}. Waiting for the user's ALLOW in the Smokescreen window (smk ui).",
+                k["name"].as_str().unwrap_or(""),
+                spots::describe(&a)
+            );
+        }
+    }
 }
 
 /// Every key's name, sites, date and state, as the safe reports them. A
@@ -602,7 +682,7 @@ fn keys() -> Result<Vec<Value>> {
     Ok(Vault::load()?
         .secrets
         .iter()
-        .map(|(n, e)| json!({ "name": n, "sites": e.hosts, "updated": vault::date(e.updated), "pending": e.pending, "tampered": false }))
+        .map(|(n, e)| json!({ "name": n, "sites": e.hosts, "spots": e.spots, "asks": [], "updated": vault::date(e.updated), "pending": e.pending, "tampered": false }))
         .collect())
 }
 
@@ -630,17 +710,14 @@ fn list(rest: &[String]) -> Result<()> {
         .max(4);
     println!("{:width$}  {:10}  SITES", "NAME", "UPDATED");
     for k in &keys {
-        let sites: Vec<&str> = k["sites"]
-            .as_array()
-            .map(|a| a.iter().filter_map(Value::as_str).collect())
-            .unwrap_or_default();
+        let sites = texts_of(k, "sites");
         let waiting = k["pending"].as_bool() == Some(true);
         let sites = if k["tampered"].as_bool() == Some(true) {
             "CHANGED OUTSIDE SMK - not used".to_string()
         } else if sites.is_empty() {
             "(no site - never sent; set one: smk sites NAME)".to_string()
         } else {
-            sites.join(", ")
+            sites.join(", ") + &spots::described(&texts_of(k, "spots"))
         };
         println!(
             "{:width$}  {:10}  {sites}",
@@ -652,6 +729,7 @@ fn list(rest: &[String]) -> Result<()> {
             }
         );
     }
+    print_asks(&keys);
     Ok(())
 }
 
@@ -917,6 +995,7 @@ fn status() -> Result<()> {
         ),
         None => println!("safe:   not running (smk start)"),
     }
+    print_asks(&keys().unwrap_or_default());
     let n = std::fs::read_dir(platform::ca_dir())
         .map(|d| d.flatten().count())
         .unwrap_or(0);

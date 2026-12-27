@@ -144,6 +144,11 @@ check('site the key is not bound to receives only the placeholder', r.get('unbou
 check('placeholder in a URL is not replaced', r.get('url_arg') == 'smk:PASS', r.get('url_arg'))
 check('placeholder in a body is not replaced', r.get('body') == 'smk:PASS', r.get('body'))
 check('plain http:// never gets a key', r.get('plain_http_auth') == 'Bearer smk:BEARER_KEY', r.get('plain_http_auth'))
+asks = {k['name']: k['asks'] for k in json.loads(s.run('list', '--json')[1])}
+check('...instead the window asks about those two places', asks['BEARER_KEY'] == ['header x-trace-note on httpbin.org'] and asks['PASS'] == ['param k on httpbin.org'], asks)
+time.sleep(1.2); answer(h, False); time.sleep(1.2); answer(h, False)
+asks = [a for k in json.loads(s.run('list', '--json')[1]) for a in k['asks']]
+check('...and DENY closes each question', asks == [], asks)
 check('upstream TLS uses post-quantum key exchange', 'kex=X25519MLKEM768' in r.get('pq_trace', []), r.get('pq_trace'))
 check('bound site is intercepted by the local CA', r.get('issuer_bound', ['?'])[0] == 'Smokescreen', r.get('issuer_bound'))
 check('other sites pass through untouched', r.get('issuer_unbound', ['Smokescreen'])[0] != 'Smokescreen', r.get('issuer_unbound'))

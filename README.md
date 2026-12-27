@@ -83,7 +83,7 @@ $ python app.py                   # ...and the app still talks to OpenAI normall
 
 1. **The safe.** `smk` runs a small background process, *the safe*, which holds your keys. It locks itself so that no other program running as you can read its memory, inject code into it or debug it. You can still stop it at any time.
 2. **Placeholders everywhere.** Every program gets an environment variable per key, but its value is a placeholder: `OPENAI_API_KEY=smk:OPENAI_API_KEY`. Agents can read the names and use them. The placeholders are worthless on their own.
-3. **The swap happens on the way out.** Programs are pointed at the safe as their HTTPS proxy. When an HTTPS request to a key's own site (say `api.openai.com`) carries `smk:OPENAI_API_KEY` in an auth header or a key-like URL parameter (`?api-key=`), the safe puts the real key in its place and sends the request on. Every key has a site, so a server that isn't the key's site never gets it. The program never holds the real key, so it can't print it, log it, or send it anywhere else.
+3. **The swap happens on the way out.** Programs are pointed at the safe as their HTTPS proxy. When an HTTPS request to a key's own site (say `api.openai.com`) carries `smk:OPENAI_API_KEY` where a key belongs (an auth header, `?api_key=`, or a place you approved for that key), the safe puts the real key in its place and sends the request on. Every key has a site, so a server that isn't the key's site never gets it. The program never holds the real key, so it can't print it, log it, or send it anywhere else.
 4. **You approve anything sensitive in the safe's own window.** Seeing, replacing or deleting a key, changing where it may be sent, and your passphrase all happen only in the Smokescreen window. The window draws itself pixel by pixel, is hidden from screenshots and screen recording, and on Windows ignores keystrokes and clicks that software generates. The terminal never asks for your passphrase and never prints a value.
 
 Nothing to change in your code: it keeps reading `process.env.OPENAI_API_KEY` or `os.environ["OPENAI_API_KEY"]`.
@@ -162,7 +162,16 @@ Names follow environment-variable rules: letters, digits and `_`, not starting w
 
 ## Which programs work
 
-Anything that sends the key in an HTTP header (`Authorization: Bearer …`, `x-api-key`, Basic auth and other headers whose name contains `auth`, `key`, `token`, `secret`, `password` or `credential`) over HTTPS, and that uses `HTTPS_PROXY`. That covers most API keys and most tools:
+Anything that sends the key over HTTPS in a header or the URL, and that uses `HTTPS_PROXY`. The usual places (`Authorization: Bearer …`, `X-Api-Key`, Basic auth, `?api_key=`) work for every key. For an API that wants it somewhere else, say where when you set the key up (your agent finds it in the docs), and smk puts it exactly there:
+
+```sh
+smk ACME_API_KEY "api.acme.com" --header api_key
+smk ALCHEMY_API_KEY "https://eth-mainnet.g.alchemy.com/v2/{key}"
+```
+
+If a program puts a key in any other place, smk sends only the placeholder, and the window asks you to **allow** or **deny** that place.
+
+This covers most API keys and most tools:
 
 - Python (`requests`, `httpx`, the OpenAI and Anthropic SDKs), Node 24+ (`fetch`), and curl (Windows' own curl too).
 - Not: programs that only trust the operating system's certificate store, such as PowerShell's `Invoke-WebRequest`/`Invoke-RestMethod` and other .NET programs, or Go programs on Windows. They refuse smk's certificate: their first request to a key's site fails, after which smk lets their traffic to that site through untouched, so they never get the key.
@@ -182,7 +191,8 @@ Tested on Windows. macOS and Linux have most of these protections written but un
 | read `~/.smokescreen/vault.json` | names and sites only; values are encrypted |
 | read the safe's memory, inject code, debug it, hijack its threads | refused by Windows (the safe's process and threads are locked) |
 | load a DLL into the safe through a window hook | refused (the safe loads only Microsoft-signed DLLs and no hooks) |
-| send the key to its own server | the safe only adds a key for that key's own sites, only in auth headers (`Authorization`, `X-Api-Key`, `X-<Vendor>-Token` and the like) or key URL parameters (`key`, `api-key`, `token`...), only over HTTPS on port 443 |
+| send the key to its own server | the safe only adds a key for that key's own sites, only over HTTPS on port 443 |
+| put the key somewhere the site shows it to others, like a file name or a message, and read it there | the safe adds a key only in the standard auth headers and URL parameters, or in the exact place you approved for it; never in a request's body |
 | smuggle a second request past the safe, so the key lands in data the site stores (CWE-444) | requests on a key's connection are parsed strictly; two lengths, stray line breaks, folded or malformed headers and odd encodings close the connection |
 | make a site echo the key back | echoes are masked before the program sees them: as is, JSON-escaped, percent-encoded or base64, even when split across chunks, reads or WebSocket frames. Compressed replies can't be checked, so they are refused (502) |
 | guess a key a character at a time by watching for the masking's pause | after 3 such pauses that key is no longer sent until you type your passphrase again |
