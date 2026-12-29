@@ -1,0 +1,26 @@
+# One pull request a week per kind of dependency; security fixes come at once.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directories: ["/", "/tests/e2e/hookdll"]
+    schedule: { interval: weekly }
+    # New releases wait a week: a bad one is usually noticed by then.
+    cooldown: { default-days: 7 }
+    groups:
+      # Major versions get a pull request each: they can break things.
+      cargo:
+        update-types: [minor, patch]
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule: { interval: weekly }
+    cooldown: { default-days: 7 }
+    groups:
+      actions:
+        patterns: ["*"]
+  - package-ecosystem: pip
+    directory: "/tests/e2e"
+    schedule: { interval: weekly }
+    cooldown: { default-days: 7 }
+    groups:
+      pip:
+        patterns: ["*"]

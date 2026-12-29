@@ -114,6 +114,14 @@ pub struct State {
     denied: HashSet<Ask>,
 }
 
+/// What a passphrase was typed for.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Pass {
+    Create,
+    Unlock,
+    Change,
+}
+
 pub enum UiEvent {
     Open {
         action: String,
@@ -123,6 +131,8 @@ pub enum UiEvent {
         reason: String,
     },
     Changed,
+    /// The passphrase work the window started in the background is done.
+    Passed(Pass, Result<()>),
     /// Once a second, so the window's timers (hiding a revealed value, ending
     /// an idle session) run even when nothing else happens.
     Tick,
@@ -808,11 +818,15 @@ impl Safe {
     }
 
     pub fn change_passphrase(&self, new: &SecretString) -> Result<()> {
-        let st = self.state.lock().unwrap();
-        let u = st.unlocked.as_ref().ok_or("locked")?;
+        // Not under the state's lock: this takes a while, and programs' requests
+        // and the window need it.
+        let identity = {
+            let st = self.state.lock().unwrap();
+            st.unlocked.as_ref().ok_or("locked")?.identity.clone()
+        };
         let _lock = vault::Lock::acquire()?;
         let mut v = Vault::load()?;
-        v.rekey(&u.identity, new)?;
+        v.rekey(&identity, new)?;
         v.save()
     }
 }

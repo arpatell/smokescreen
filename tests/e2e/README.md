@@ -12,6 +12,7 @@ They are Windows-only so far, because they drive the Smokescreen window with Win
 | `cert_popup.py` | The CERTIFICATES pop-up: one row per certificate, nothing cut off, scrolling, and automatic six-month renewal (shortened to 20 seconds in the test build). |
 | `confirm.py` | The `[y/N]` question when a key's value is added in a real terminal (ConPTY), and the shell-history scrub. |
 | `spots.py` | Where in a request a key may go: standard places, a header or URL place set up with the key, and the window's ALLOW and DENY for any other. |
+| `passphrase.py` | Enter, double clicks and closing the window while the passphrase is checked: each counts once. |
 
 ## Run them
 

@@ -5,7 +5,7 @@
 //! only place the passphrase is ever typed.
 
 use crate::platform;
-use crate::safe::{Ask, Safe, UiEvent};
+use crate::safe::{Ask, Pass, Safe, UiEvent};
 use crate::spots;
 use crate::vault::{self, Vault};
 use age::secrecy::SecretString;
@@ -71,6 +71,9 @@ fn session_idle() -> Duration {
 fn reveal_for() -> Duration {
     timer("REVEAL_FOR", 30)
 }
+/// Clicks this soon after another in the same place are the same click.
+const AGAIN: Duration = Duration::from_millis(400);
+
 fn cooldown() -> Duration {
     timer("COOLDOWN", 60)
 }
@@ -412,6 +415,13 @@ struct App {
     message_at: Instant,
     wrong: u32,
     cooldown: Option<Instant>,
+    /// Passphrase work running in the background. Until it is done, keys and
+    /// clicks do nothing. `false`: the window was closed meanwhile.
+    busy: Option<(Pass, bool)>,
+    /// When that last ended: what was still aimed at the screen before it
+    /// must not land on the one after.
+    settled: Option<Instant>,
+    last_click: Option<((f32, f32), Instant)>,
     scroll: usize,
     /// The certificates pop-up's scroll position and how many rows fit.
     cert_scroll: usize,
@@ -478,6 +488,9 @@ pub fn run(safe: Arc<Safe>) -> vault::Result<()> {
         message_at: Instant::now(),
         wrong: 0,
         cooldown: None,
+        busy: None,
+        settled: None,
+        last_click: None,
         scroll: 0,
         cert_scroll: 0,
         cert_rows_shown: 0,
@@ -599,6 +612,9 @@ impl App {
 
     fn hide(&mut self) {
         self.end_session();
+        if let Some((_, open)) = &mut self.busy {
+            *open = false;
+        }
         if let Some(w) = &self.window {
             w.set_visible(false);
         }
@@ -651,6 +667,79 @@ impl App {
         }
     }
 
+    /// Work on a passphrase takes a second or so, on purpose (each guess at
+    /// it costs the same): off this thread, so the window stays alive.
+    fn pass(&mut self, what: Pass, text: Zeroizing<String>) {
+        if self.busy.is_some() {
+            return;
+        }
+        self.busy = Some((what, true));
+        self.message = (String::new(), false);
+        let pass = SecretString::from(text.to_string());
+        let safe = self.safe.clone();
+        std::thread::spawn(move || {
+            let done = match what {
+                Pass::Create => safe.create(&pass),
+                Pass::Unlock => safe.unlock(&pass),
+                Pass::Change => safe.change_passphrase(&pass),
+            };
+            safe.notify(UiEvent::Passed(what, done));
+        });
+    }
+
+    fn passed(&mut self, what: Pass, result: vault::Result<()>) {
+        let open = self.busy.take().is_some_and(|(_, open)| open);
+        self.settled = Some(Instant::now());
+        // The buttons on screen are still the ones from before.
+        self.hits.clear();
+        match result {
+            Ok(()) if what == Pass::Change => {
+                self.edit = None;
+                self.focus = None;
+                self.say("PASSPHRASE CHANGED", false);
+            }
+            Ok(()) => {
+                self.wrong = 0;
+                if !open {
+                    // Closed while it ran: programs can use keys, but the
+                    // window asks again.
+                    return self.end_session();
+                }
+                self.last_input = Instant::now();
+                self.session = true;
+                self.screen = Screen::Board;
+                self.focus = (what == Pass::Create).then_some(F::Name);
+                self.load_rows();
+                let n = self.safe.state.lock().unwrap().tampered.len();
+                if n > 0 {
+                    self.say(format!("{n} KEY(S) CHANGED OUTSIDE SMK"), true);
+                } else {
+                    // Success needs no message, and clears any earlier error.
+                    self.message = (String::new(), false);
+                }
+                self.apply_pending();
+            }
+            Err(e) if e == "wrong passphrase" => {
+                self.wrong += 1;
+                if self.wrong >= MAX_WRONG {
+                    self.cooldown = Some(Instant::now());
+                    self.say("WRONG PASSPHRASE - WAIT 60S", true);
+                } else {
+                    self.say(
+                        format!("WRONG PASSPHRASE - {} LEFT", MAX_WRONG - self.wrong),
+                        true,
+                    );
+                }
+            }
+            Err(e) => self.say(e, true),
+        }
+    }
+
+    /// Whether a click or Enter now can only be left over from before.
+    fn stale(&self) -> bool {
+        self.busy.is_some() || self.settled.is_some_and(|t| t.elapsed() < AGAIN)
+    }
+
     fn act(&mut self, a: A) {
         match a {
             A::Create => {
@@ -661,19 +750,13 @@ impl App {
                 if p1 != p2 {
                     return self.say("PASSPHRASES DIFFER", true);
                 }
-                match self.safe.create(&SecretString::from(p1.to_string())) {
-                    Ok(()) => {
-                        self.session = true;
-                        self.screen = Screen::Board;
-                        self.focus = Some(F::Name);
-                        self.load_rows();
-                        // Success needs no message, and clears any earlier error.
-                        self.message = (String::new(), false);
-                    }
-                    Err(e) => self.say(e, true),
-                }
+                self.pass(Pass::Create, p1);
             }
             A::Unlock => {
+                // Nothing typed is not a wrong passphrase.
+                if self.fields.get(&F::Pass).is_none_or(|p| p.is_empty()) {
+                    return;
+                }
                 if let Some(t) = self.cooldown {
                     if t.elapsed() < cooldown() {
                         self.take(F::Pass);
@@ -685,37 +768,8 @@ impl App {
                     self.cooldown = None;
                     self.wrong = 0;
                 }
-                let pass = SecretString::from(self.take(F::Pass).to_string());
-                match self.safe.unlock(&pass) {
-                    Ok(()) => {
-                        self.wrong = 0;
-                        self.session = true;
-                        self.screen = Screen::Board;
-                        self.focus = None;
-                        self.load_rows();
-                        let n = self.safe.state.lock().unwrap().tampered.len();
-                        if n > 0 {
-                            self.say(format!("{n} KEY(S) CHANGED OUTSIDE SMK"), true);
-                        } else {
-                            // Success needs no message, and clears any earlier error.
-                            self.message = (String::new(), false);
-                        }
-                        self.apply_pending();
-                    }
-                    Err(e) if e == "wrong passphrase" => {
-                        self.wrong += 1;
-                        if self.wrong >= MAX_WRONG {
-                            self.cooldown = Some(Instant::now());
-                            self.say("WRONG PASSPHRASE - WAIT 60S", true);
-                        } else {
-                            self.say(
-                                format!("WRONG PASSPHRASE - {} LEFT", MAX_WRONG - self.wrong),
-                                true,
-                            );
-                        }
-                    }
-                    Err(e) => self.say(e, true),
-                }
+                let pass = self.take(F::Pass);
+                self.pass(Pass::Unlock, pass);
             }
             A::Reveal(name) => match self.safe.reveal(&name) {
                 Ok(v) => {
@@ -794,9 +848,7 @@ impl App {
                         if p1 != p2 {
                             return self.say("PASSPHRASES DIFFER", true);
                         }
-                        self.safe
-                            .change_passphrase(&SecretString::from(p1.to_string()))
-                            .map(|_| "PASSPHRASE CHANGED".into())
+                        return self.pass(Pass::Change, p1);
                     }
                 };
                 match result {
@@ -944,6 +996,12 @@ impl App {
     }
 
     fn accept_key(&mut self, ev: &KeyEvent) {
+        let enter = ev.logical_key == Key::Named(NamedKey::Enter);
+        let escape = ev.logical_key == Key::Named(NamedKey::Escape);
+        // Held down, Enter is still one Enter.
+        if (self.busy.is_some() && !escape) || (enter && (ev.repeat || self.stale())) {
+            return;
+        }
         self.last_input = Instant::now();
         self.key(ev);
         if let Some(w) = &self.window {
@@ -952,8 +1010,16 @@ impl App {
     }
 
     fn accept_click(&mut self, at: (f32, f32)) {
-        self.last_input = Instant::now();
-        self.click(at);
+        // A double click, or any number of quick ones, is one click.
+        let again = self.last_click.is_some_and(|((x, y), t)| {
+            t.elapsed() < AGAIN && (x - at.0).abs() < 8.0 && (y - at.1).abs() < 8.0
+        });
+        if !again && !self.stale() {
+            self.last_input = Instant::now();
+            self.click(at);
+        }
+        // After what it did, which may have taken a while.
+        self.last_click = Some((at, Instant::now()));
         if let Some(w) = &self.window {
             w.request_redraw();
         }
@@ -1209,8 +1275,12 @@ impl App {
                             y - 4.0,
                             140.0,
                             40.0,
-                            "CREATE",
-                            1,
+                            if self.busy.is_some() {
+                                "CREATING"
+                            } else {
+                                "CREATE"
+                            },
+                            if self.busy.is_some() { 0 } else { 1 },
                             A::Create,
                         );
                     } else {
@@ -1232,8 +1302,12 @@ impl App {
                             y,
                             140.0,
                             40.0,
-                            "UNLOCK",
-                            1,
+                            if self.busy.is_some() {
+                                "UNLOCKING"
+                            } else {
+                                "UNLOCK"
+                            },
+                            if self.busy.is_some() { 0 } else { 1 },
                             A::Unlock,
                         );
                         p.button(
@@ -1496,7 +1570,20 @@ impl App {
                             0,
                             A::Cancel,
                         );
-                        p.button(bx + bw - 140.0, ey + 20.0, 140.0, 44.0, "SAVE", 1, A::Save);
+                        let (label, kind) = if self.busy.is_some() {
+                            ("SAVING", 0)
+                        } else {
+                            ("SAVE", 1)
+                        };
+                        p.button(
+                            bx + bw - 140.0,
+                            ey + 20.0,
+                            140.0,
+                            44.0,
+                            label,
+                            kind,
+                            A::Save,
+                        );
                     } else {
                         let nw = 260.0;
                         let sw2 = 240.0;
@@ -1727,7 +1814,7 @@ impl App {
                 ]
                 .map(|(label, t)| (label, wrap(&t, (tw / 9.6) as usize)));
                 let n: usize = texts.iter().map(|(_, lines)| lines.len()).sum();
-                let mh = 274.0 + n as f32 * 22.0;
+                let mh = 314.0 + n as f32 * 22.0;
                 let my = ((lh - mh) / 2.0).max(8.0);
                 p.rect(tx - 34.0, my - 6.0, mw + 12.0, mh + 12.0, 0x1b1d20);
                 p.rect(tx - 28.0, my, mw, mh, BOARD);
@@ -1745,8 +1832,10 @@ impl App {
                     y += 12.0;
                 }
                 for line in [
-                    "A program wants this key sent there. Allow it only if the",
-                    "site's docs say the key goes there. If not sure, deny.",
+                    "Were you or your agent just setting this key up? If not, deny.",
+                    "Agents can get this wrong. If the header or URL above doesn't look",
+                    "like a place for a key, deny and have your agent double-check the",
+                    "site's docs.",
                 ] {
                     p.text(true, 13.0, 0.0, tx, y, LIGHT, line);
                     y += 20.0;
@@ -1872,6 +1961,12 @@ impl ApplicationHandler<UiEvent> for App {
                 }
             }
             UiEvent::Tick => {}
+            UiEvent::Passed(what, result) => {
+                self.passed(what, result);
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+            }
             UiEvent::Changed => {
                 if self.session {
                     self.load_rows();
