@@ -789,11 +789,19 @@ mod imp {
         vars: &[(String, Option<String>)],
     ) -> Result<Vec<(String, Option<String>)>> {
         let mut previous = Vec::new();
+        let mut changed = false;
         for (name, value) in vars {
-            previous.push((name.clone(), reg_get(ENV_KEY, name)));
-            reg_set(ENV_KEY, name, value.as_deref())?;
+            let old = reg_get(ENV_KEY, name);
+            if old != *value {
+                reg_set(ENV_KEY, name, value.as_deref())?;
+                changed = true;
+            }
+            previous.push((name.clone(), old));
         }
-        broadcast_env_change();
+        // Waits for every open window to answer: only when there is news.
+        if changed {
+            broadcast_env_change();
+        }
         Ok(previous)
     }
 

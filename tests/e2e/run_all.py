@@ -16,7 +16,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
-SUITES = ['functional', 'certificates', 'cert_popup', 'confirm', 'spots', 'security']
+SUITES = ['functional', 'certificates', 'cert_popup', 'confirm', 'spots', 'passphrase', 'security']
 SUITE_TIMEOUT = int(os.environ.get('SMK_SUITE_TIMEOUT') or 15 * 60)  # seconds; the slowest suite takes under 3 minutes
 
 

@@ -304,7 +304,7 @@ def answer(hwnd, allow, lines=3):
     many lines its key, site and place take together."""
     lw, lh = client_size(hwnd)
     mw = min(lw - 96, 720); right = (lw + mw) / 2 - 28
-    mh = 274 + 22 * lines; my = max((lh - mh) / 2, 8)
+    mh = 314 + 22 * lines; my = max((lh - mh) / 2, 8)
     post_click(hwnd, right - (65 if allow else 205), my + mh - 60 + 22)
     time.sleep(0.4)
 
