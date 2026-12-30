@@ -88,6 +88,11 @@ $ python app.py                   # ...and the app still talks to OpenAI normall
 
 Nothing to change in your code: it keeps reading `process.env.OPENAI_API_KEY` or `os.environ["OPENAI_API_KEY"]`.
 
+**Sites without a key** go through the safe too, because a program that uses `HTTPS_PROXY` sends all its HTTPS traffic there. The safe passes it on untouched: it doesn't decrypt it or read it, and it does so while locked as well (locked only holds back the keys). Two things follow:
+
+- Those programs reach no site while the safe isn't running: in the seconds after you log in before it starts (it starts from a task at login), or after `smk stop`. The next `smk` command starts it again.
+- To keep one program out of it entirely, start it with `NO_PROXY=*` (or `HTTPS_PROXY` empty). It then can't use keys.
+
 ## Install
 
 **macOS / Linux**

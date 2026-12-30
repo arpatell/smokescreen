@@ -1032,7 +1032,7 @@ fn stop() -> Result<()> {
     while start.elapsed() < Duration::from_secs(5) {
         if running().is_none() {
             println!(
-                "Stopped the safe. Programs can't use keys until it starts again (smk start)."
+                "Stopped the safe. Until it starts again (smk start), programs that use HTTPS_PROXY can't reach any site, not only the ones with keys."
             );
             return Ok(());
         }
