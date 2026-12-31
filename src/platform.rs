@@ -109,8 +109,17 @@ pub fn lock_cli() -> Result<()> {
 
 pub use imp::{
     autostart_install, autostart_remove, cursor_in_window, input_from_person, is_physical_device,
-    listener_is_genuine, set_global_env, spawn_detached, trusted_smk_certs, untrust_hash,
+    listener_is_genuine, read_hidden, set_global_env, spawn_detached, trusted_smk_certs,
+    untrust_hash,
 };
+
+/// The line `read_hidden` read, without its line break.
+fn typed_line(raw: String) -> Option<zeroize::Zeroizing<String>> {
+    let raw = zeroize::Zeroizing::new(raw);
+    Some(zeroize::Zeroizing::new(
+        raw.trim_end_matches(['\r', '\n']).to_string(),
+    ))
+}
 
 #[cfg(any(windows, target_os = "macos"))]
 pub use imp::exclude_from_capture;
@@ -121,6 +130,42 @@ pub use imp::{path_add, path_remove};
 #[cfg(windows)]
 mod imp {
     use super::*;
+
+    /// One line typed in this console, not shown on screen. None: Ctrl+C,
+    /// or stdin is not a console (a pipe, a file, an agent's tool).
+    pub fn read_hidden() -> Option<zeroize::Zeroizing<String>> {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use windows_sys::Win32::System::Console::{
+            ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE,
+            SetConsoleCtrlHandler, SetConsoleMode,
+        };
+        static MODE: AtomicU32 = AtomicU32::new(0);
+        // Ctrl+C ends smk as usual, but not with the console left silent.
+        unsafe extern "system" fn restore(_: u32) -> i32 {
+            unsafe {
+                SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), MODE.load(Ordering::SeqCst));
+            }
+            0
+        }
+        unsafe {
+            let h = GetStdHandle(STD_INPUT_HANDLE);
+            let mut mode = 0;
+            if h.is_null() || GetConsoleMode(h, &mut mode) == 0 {
+                return None;
+            }
+            MODE.store(mode, Ordering::SeqCst);
+            SetConsoleCtrlHandler(Some(restore), 1);
+            SetConsoleMode(h, (mode & !ENABLE_ECHO_INPUT) | ENABLE_LINE_INPUT);
+            let mut line = String::new();
+            let read = std::io::stdin().read_line(&mut line);
+            SetConsoleMode(h, mode);
+            SetConsoleCtrlHandler(Some(restore), 0);
+            eprintln!();
+            read.ok()?;
+            typed_line(line)
+        }
+    }
+
     use std::ffi::{OsStr, c_void};
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{CloseHandle, HWND, INVALID_HANDLE_VALUE, LocalFree};
@@ -1160,6 +1205,38 @@ mod imp {
 #[cfg(unix)]
 mod imp {
     use super::*;
+
+    /// One line typed in this terminal, not shown on screen. None: Ctrl+C,
+    /// or stdin is not a terminal.
+    pub fn read_hidden() -> Option<zeroize::Zeroizing<String>> {
+        static OLD: std::sync::OnceLock<libc::termios> = std::sync::OnceLock::new();
+        // Ctrl+C ends smk as usual, but not with the terminal left silent.
+        extern "C" fn restore(_: libc::c_int) {
+            if let Some(old) = OLD.get() {
+                unsafe { libc::tcsetattr(0, libc::TCSANOW, old) };
+            }
+            unsafe { libc::_exit(130) };
+        }
+        unsafe {
+            let mut old: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(0, &mut old) != 0 {
+                return None;
+            }
+            let _ = OLD.set(old);
+            let before = libc::signal(libc::SIGINT, restore as libc::sighandler_t);
+            let mut quiet = old;
+            quiet.c_lflag &= !libc::ECHO;
+            quiet.c_lflag |= libc::ICANON;
+            libc::tcsetattr(0, libc::TCSANOW, &quiet);
+            let mut line = String::new();
+            let read = std::io::stdin().read_line(&mut line);
+            libc::tcsetattr(0, libc::TCSANOW, &old);
+            libc::signal(libc::SIGINT, before);
+            eprintln!();
+            read.ok()?;
+            typed_line(line)
+        }
+    }
 
     pub fn lock_process(_new_objects: bool) -> Result<()> {
         unsafe {

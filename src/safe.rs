@@ -131,6 +131,9 @@ pub enum UiEvent {
         reason: String,
     },
     Changed,
+    /// Unlocked from a terminal (`smk unlock`): the window's request for the
+    /// passphrase is answered.
+    Unlocked,
     /// The passphrase work the window started in the background is done.
     Passed(Pass, Result<()>),
     /// Once a second, so the window's timers (hiding a revealed value, ending
@@ -147,6 +150,39 @@ pub struct Safe {
     trusted: Mutex<Option<String>>,
     upstream: Arc<rustls::ClientConfig>,
     pub port: u16,
+    /// Wrong passphrases typed in a terminal (`smk unlock`). Held while one is
+    /// tried, so guesses wait in line.
+    tries: Mutex<Tries>,
+}
+
+/// Any program can ask the safe to unlock, so guessing must stay slow: after
+/// five wrong passphrases it waits a minute, then twice as long after each
+/// further five, up to an hour.
+#[derive(Default)]
+struct Tries {
+    wrong: u32,
+    rounds: u32,
+    until: Option<Instant>,
+}
+
+const MAX_WRONG: u32 = 5;
+
+impl Tries {
+    /// Seconds left to wait, if any.
+    fn wait(&self, now: Instant) -> Option<u64> {
+        let until = self.until?;
+        (now < until).then(|| (until - now).as_secs() + 1)
+    }
+
+    fn failed(&mut self, now: Instant) {
+        self.wrong += 1;
+        if self.wrong >= MAX_WRONG {
+            self.wrong = 0;
+            self.rounds += 1;
+            let secs = 60u64 << (self.rounds - 1).min(6);
+            self.until = Some(now + Duration::from_secs(secs.min(3600)));
+        }
+    }
 }
 
 fn err_json(code: u16, msg: &str) -> (u16, Value) {
@@ -181,6 +217,7 @@ impl Safe {
             trusted: Mutex::new(None),
             upstream: Arc::new(cfg),
             port,
+            tries: Mutex::new(Tries::default()),
         }
     }
 
@@ -1367,6 +1404,35 @@ fn route(safe: &Arc<Safe>, method: &str, path: &str, body: &Value) -> (u16, Valu
             crate::history::keep_out(&s("name"), &s("value"));
             (200, json!({}))
         }
+        // `smk unlock` in a terminal. It only lets programs use keys: the
+        // window still asks for the passphrase itself before showing anything.
+        ("POST", "/smk/unlock") => {
+            let pass = Zeroizing::new(s("passphrase"));
+            if pass.is_empty() {
+                return err_json(400, "no passphrase");
+            }
+            let mut tries = safe.tries.lock().unwrap();
+            if let Some(secs) = tries.wait(Instant::now()) {
+                return err_json(429, &format!("too many wrong passphrases: wait {secs}s"));
+            }
+            match safe.unlock(&SecretString::from(pass.to_string())) {
+                Ok(()) => {
+                    *tries = Tries::default();
+                    drop(tries);
+                    safe.notify(UiEvent::Unlocked);
+                    (200, json!({ "unlocked": true }))
+                }
+                Err(e) if e == "wrong passphrase" => {
+                    tries.failed(Instant::now());
+                    let left = match tries.wait(Instant::now()) {
+                        Some(secs) => format!("wait {secs}s before trying again"),
+                        None => format!("{} tries left", MAX_WRONG - tries.wrong),
+                    };
+                    err_json(403, &format!("wrong passphrase ({left})"))
+                }
+                Err(e) => err_json(500, &e),
+            }
+        }
         ("POST", "/smk/stop") => (200, json!({ "stopping": true })),
         _ => err_json(404, "no such endpoint. The safe never hands out values."),
     }
@@ -1391,6 +1457,27 @@ pub fn run() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn guessing_the_passphrase_gets_slower() {
+        let t0 = std::time::Instant::now();
+        let mut t = super::Tries::default();
+        for _ in 0..4 {
+            t.failed(t0);
+        }
+        assert_eq!(t.wait(t0), None, "four wrong: no wait yet");
+        t.failed(t0);
+        assert_eq!(t.wait(t0), Some(61));
+        for _ in 0..5 {
+            t.failed(t0);
+        }
+        assert_eq!(t.wait(t0), Some(121), "twice as long the next time");
+        for _ in 0..50 {
+            t.failed(t0);
+        }
+        assert_eq!(t.wait(t0), Some(3601), "never more than an hour");
+        assert_eq!(t.wait(t0 + std::time::Duration::from_secs(3601)), None);
+    }
+
     use super::*;
     use rustls::client::danger::ServerCertVerifier;
     use rustls::pki_types::{ServerName, UnixTime};

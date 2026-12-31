@@ -72,7 +72,11 @@ fn dispatch(args: Vec<String>) -> Result<ExitCode> {
             println!("Opened the Smokescreen window.");
         }
         "status" => status()?,
-        "unlock" | "passwd" | "passphrase" | "init" | "setup" => {
+        "unlock" => {
+            no_args(rest)?;
+            unlock()?;
+        }
+        "passwd" | "passphrase" | "init" | "setup" => {
             no_args(rest)?;
             open_window("", "")?;
             println!(
@@ -150,6 +154,7 @@ fn help() -> String {
   smk rm NAME                 delete a key
   smk ui                      open the window
 
+  smk unlock                  type your passphrase here (hidden) so programs can use keys
   smk status | start | stop   the safe (the background process holding keys)
   smk agents                  tell your AI agents about smk: adds a short note to
                               their global rules (--remove takes it out)
@@ -209,6 +214,7 @@ fn help_for(command: &str) -> Option<String> {
         "sites" => "smk sites NAME\n\nOpens the Smokescreen window to change where a key may be sent, after your\npassphrase. For a key without a value yet, use: smk reserve NAME \"site\"\n".into(),
         "rm" | "delete" => "smk rm NAME\n\nOpens the Smokescreen window to delete a key, after your passphrase.\n".into(),
         "ui" | "open" => "smk ui\n\nOpens the Smokescreen window.\n".into(),
+        "unlock" => "smk unlock\n\nAsks for your passphrase in this terminal, without showing it, and unlocks the safe so programs can use keys. Showing, changing or deleting a key still needs the passphrase in the window. Run by a program rather than typed in a terminal, it opens the window instead.\n".into(),
         "status" => "smk status\n\nShows the vault, the safe, and whether this terminal uses smk.\n".into(),
         "start" | "stop" => "smk start | stop\n\nStart or stop the safe. While it is stopped, programs can't use keys.\n".into(),
         "agents" => "smk agents [--remove] [--dry-run]\n\nTells the AI agents on this computer that smk exists, so \"add X to smk\" works in\nany project: adds a short note to the global rules of Claude Code, Codex, Gemini\nCLI and Copilot CLI (the ones you have). Run it again to update the note.\n  --remove    take the note out again\n  --dry-run   show the note and the files, change nothing\n".into(),
@@ -611,6 +617,46 @@ fn forget_typed(name: &str, value: &str) {
             }
         );
     }
+}
+
+/// `smk unlock`: let programs use keys, with the passphrase typed in this
+/// terminal and never shown. Only in a terminal a person types in: run by a
+/// program (an agent's tool, a pipe) it opens the window instead.
+fn unlock() -> Result<()> {
+    let st = ensure_running()?;
+    if st["vault"].as_bool() != Some(true) {
+        open_window("", "")?;
+        return Err(
+            "no vault yet. Set your passphrase in the Smokescreen window that just opened.".into(),
+        );
+    }
+    if st["unlocked"].as_bool() == Some(true) {
+        println!("Already unlocked: programs can use keys.");
+        return Ok(());
+    }
+    if !interactive() {
+        open_window("", "")?;
+        return Err("type the passphrase in a terminal of your own (smk unlock there), or in the Smokescreen window, which just opened.".into());
+    }
+    eprint!("Passphrase (not shown as you type): ");
+    let _ = std::io::stderr().flush();
+    let Some(pass) = platform::read_hidden() else {
+        return Err("nothing unlocked. In this terminal smk can't hide what you type: use the Smokescreen window (smk ui).".into());
+    };
+    if pass.is_empty() {
+        return Err("nothing typed, nothing unlocked".into());
+    }
+    let (code, v) = send_values("/smk/unlock", &json!({ "passphrase": pass.as_str() }))?;
+    if code != 200 {
+        return Err(v["error"]
+            .as_str()
+            .unwrap_or("the safe refused")
+            .to_string());
+    }
+    println!(
+        "Unlocked: programs can use keys until you log out or lock it. Showing or changing a key still asks for the passphrase in the window."
+    );
+    Ok(())
 }
 
 /// Ask in the terminal whether the key may go to these sites, and there.

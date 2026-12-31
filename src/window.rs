@@ -1967,6 +1967,13 @@ impl ApplicationHandler<UiEvent> for App {
                     w.request_redraw();
                 }
             }
+            UiEvent::Unlocked => {
+                // Only the request to unlock is answered: anything else you
+                // opened the window for still waits for you there.
+                if !self.session && self.pending.is_none() && self.busy.is_none() {
+                    self.hide();
+                }
+            }
             UiEvent::Changed => {
                 if self.session {
                     self.load_rows();
