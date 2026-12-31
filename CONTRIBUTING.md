@@ -27,7 +27,7 @@ CI runs all of this on every pull request. A change to the safe, the proxy, the 
 ## Ground rules
 
 - Never print a value, write one to a log, or put one in an error message.
-- The passphrase is only ever typed in the window. No command-line flag, file, pipe or environment variable for it.
+- The passphrase is typed only in the window, or hidden in a terminal a person types in (`smk unlock`, which only unlocks for programs). No command-line flag, file, pipe or environment variable for it.
 - The `e2e` feature (synthetic input, a fast passphrase work factor) is for tests only and must never be needed by a release build.
 - Keep dependencies few. New ones are checked against the RustSec advisory database in CI.
 - Plain, direct wording in the CLI, the window and the docs.
