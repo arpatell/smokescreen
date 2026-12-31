@@ -30,10 +30,10 @@ curl -fsSL https://raw.githubusercontent.com/arpatell/smokescreen/main/install.s
 smk agents
 ```
 
-**3. Add a key.** Ask your agent to *"add Helius to smk"*. It sets up the name and site, then you paste the key:
+**3. Add a key.** Ask your agent to *"add Helius to smk"*. It sets up the name and site, then you paste the key where it isn't shown:
 
 ```sh
-smk HELIUS_API_KEY "your-key"
+smk set HELIUS_API_KEY
 ```
 
 Or do it all yourself: `smk HELIUS_API_KEY "your-key" "mainnet.helius-rpc.com"`
@@ -52,14 +52,15 @@ Or do it all yourself: `smk HELIUS_API_KEY "your-key" "mainnet.helius-rpc.com"`
 
 ```text
 $ smk HELIUS_API_KEY "mainnet.helius-rpc.com"
-HELIUS_API_KEY will only be sent to mainnet.helius-rpc.com. Add its value: smk HELIUS_API_KEY "<the key>"
+HELIUS_API_KEY will only be sent to mainnet.helius-rpc.com. Add its value, pasted where it isn't shown: smk set HELIUS_API_KEY
 ```
 
-Then you paste the key in your own terminal. smk shows you the site the agent set up and asks before saving; from then on the key is sent there and nowhere else:
+Then you paste the key in your own terminal. smk shows you the site the agent set up and asks first; what you paste isn't shown, so it never ends up in a command line, your shell's history or the scrollback. From then on the key is sent there and nowhere else:
 
 ```text
-$ smk HELIUS_API_KEY "your-key"
+$ smk set HELIUS_API_KEY
 Send HELIUS_API_KEY only to mainnet.helius-rpc.com? [y/N] y
+Paste the value of HELIUS_API_KEY (not shown), then Enter:
 Added HELIUS_API_KEY (sent only to mainnet.helius-rpc.com)
 ```
 
@@ -131,6 +132,7 @@ Run the same line again to update; your vault is kept. Options, as environment v
 
 | Command | What it does |
 |---|---|
+| `smk set NAME` | Paste a key's value, not shown. Its site is the one set up for it (or a well-known name's); `smk set NAME - "site"` names one. |
 | `smk NAME "value" "site"` | Add a key, sent only to that site. Either order works. Several sites go in one list with commas: `"site1,site2"`; `*.example.com` covers its subdomains. Well-known names (OpenAI, Anthropic, Gemini, GitHub, Stripe and about 20 more) need no site. |
 | `smk NAME - "site" < file` | The same, with the value read from stdin. |
 | `smk NAME "site"` | Set up a key's site (or sites) now, its value later. Agents can do this. Until it has a value, running it again changes the sites. |
@@ -224,7 +226,7 @@ Be clear-eyed about these:
 - **Agents can use your keys.** That's the point: if a program can call OpenAI with your key, so can an agent. What it can't do is *take* the key away. If a site lets one key create others (admin keys), an agent can use that to make a new key it can read. Don't add keys with that power.
 - **A keylogger or a fake window.** A program running as you can record your keyboard, or draw a convincing fake Smokescreen window to phish your passphrase. With the passphrase and a copy of `vault.json` it could decrypt your keys. Only type your passphrase when *you* asked for the window or it says a program you're running needs a key.
 - **The clipboard.** If you copy a key from a website to paste it into smk, it sits on your clipboard (and in Windows clipboard history) where any program can read it. Typing it, or turning off clipboard history, avoids that.
-- **Keys passed as arguments.** `smk NAME "value"` removes that line from the PowerShell, bash, zsh and fish history files, and the safe removes it again if a shell writes it back (bash does when it closes). But the terminal window still shows it, and the up arrow brings it back, until you close it; and other programs can see a command line while it runs. Use the window's ADD instead, or pipe it in: `smk NAME - "site" < file`.
+- **Keys passed as arguments.** `smk NAME "value"` removes that line from the PowerShell, bash, zsh and fish history files, and the safe removes it again if a shell writes it back (bash does when it closes). But the terminal window still shows it, and the up arrow brings it back, until you close it; and other programs can see a command line while it runs. Use `smk set NAME` instead (it asks for the value and doesn't show it), the window's ADD, or pipe it in: `smk NAME - "site" < file`.
 - **A site that transforms a key before echoing it** in some other way (hex, reversed, hashed is fine) won't be masked.
 - **What `vault.json` plus your passphrase gives.** Whoever has both has your keys, and smk's certificate authorities. Those can only vouch for the domains your keys go to (X.509 name constraints, which Windows, OpenSSL and rustls enforce), never for your bank or email.
 - **Admin rights.** A program running as administrator can get around everything here.

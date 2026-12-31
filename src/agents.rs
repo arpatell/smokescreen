@@ -32,7 +32,7 @@ pub fn note(exe: &Path) -> String {
 `smk` holds this computer's API keys. Use it whenever a task needs an API key or token, or the user says something like \"add X to smk\". If the command isn't found, run it as `{}`.
 
 - `smk list` shows each key's name and site, never its value. To use a key, write `smk:NAME` where the key would go (`Authorization: Bearer smk:NAME`), or read the variable `NAME` as usual.
-- To add a key: in the API's official docs, find its host and exactly where the key goes in a request. Run `smk reserve NAME \"api.host.com\"`, then ask the user to run `smk NAME \"the key\"` in their own terminal. `Authorization`, `X-Api-Key` and `?api_key=` need nothing more; for another header add `--header api_key`, for a key in the URL write `\"https://api.host.com/v2/{{key}}\"`.
+- To add a key: in the API's official docs, find its host and exactly where the key goes in a request. Run `smk reserve NAME \"api.host.com\"`, then ask the user to run `smk set NAME` in their own terminal (it asks for the key and doesn't show it). `Authorization`, `X-Api-Key` and `?api_key=` need nothing more; for another header add `--header api_key`, for a key in the URL write `\"https://api.host.com/v2/{{key}}\"`.
 - Check that smk can deliver the key before you ask for it. It can't if the key goes in the request's body, signs requests (AWS, webhook secrets), or isn't sent over HTTPS (databases, SSH). Then say so instead of having the user add a key that won't work.
 - If a request fails as if the key were wrong, run `smk status`: it says if the user has to allow something in the Smokescreen window.
 - Never ask for a key's value, print one or look for one. More: `smk --help`.

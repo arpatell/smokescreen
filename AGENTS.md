@@ -39,7 +39,7 @@ When the user wants to use a service and hasn't added its key, set the key up wi
    - another header: `smk reserve NAME "api.example.com" --header api_key`
    - in the URL's path: `smk reserve NAME "https://api.example.com/v2/{key}"`
    - another URL parameter: `smk reserve NAME "https://api.example.com/data?appid={key}"`
-5. Tell the user to paste the key in their own terminal: `smk NAME "their-key"`. It shows them the site (and the place, if you gave one) and asks y/N before saving. Never ask them to paste it to you.
+5. Tell the user to run `smk set NAME` in their own terminal. It shows them the site (and the place, if you gave one), asks y/N, then asks for the key without showing it. Never ask them to paste it to you, and never run `smk set` yourself.
 6. `smk list` shows `NO VALUE` until they have. Once it has a value, you can't change its site; only the user can, in the window (`smk sites NAME`).
 
 ## Use a key

@@ -64,7 +64,9 @@ class Smk:
         self.env = env
 
     def run(self, *args, input=None, timeout=60, env=None):
+        # A script, not a person: never the console this test may have.
         p = subprocess.run([self.exe, *args], env=env or self.env, input=input,
+                           stdin=subprocess.DEVNULL if input is None else None,
                            capture_output=True, text=True, timeout=timeout)
         return p.returncode, p.stdout, p.stderr
 

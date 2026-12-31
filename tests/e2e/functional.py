@@ -84,7 +84,7 @@ check('bad site refused', code != 0, out + err)
 # ---- 2b. site now, value later (an agent sets the site, you add the value)
 VALUES['LATER_KEY'] = 'later-dummy-value-5'
 code, out, err = s.run('LATER_KEY', 'httpbin.org')
-check('site-only: a key is set up with just its site', code == 0 and 'httpbin.org' in out and 'smk LATER_KEY' in out, out + err)
+check('site-only: a key is set up with just its site', code == 0 and 'httpbin.org' in out and 'smk set LATER_KEY' in out, out + err)
 lst = {k['name']: k for k in json.loads(s.run('list', '--json')[1])}
 check('site-only: list shows it waiting for its value', lst.get('LATER_KEY', {}).get('pending') is True and lst['LATER_KEY']['sites'] == ['httpbin.org'], lst.get('LATER_KEY'))
 check('site-only: list (text) says NO VALUE', 'NO VALUE' in [l for l in s.run('list')[1].splitlines() if l.startswith('LATER_KEY')][0])

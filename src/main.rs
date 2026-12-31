@@ -126,6 +126,8 @@ fn help() -> String {
     format!(
         "smk {} - secrets your AI agents can name but never read
 
+  smk set NAME [- \"site\"]      paste a key's value here, not shown: it never
+                              lands in a command line or your shell's history
   smk NAME \"value\" \"site\"      add a key, sent only to that site
                               (known names like OPENAI_API_KEY need no site)
   smk NAME \"site\"              set up a key's site now, its value later
@@ -205,7 +207,7 @@ fn help_for(command: &str) -> Option<String> {
             "smk reserve NAME \"site\" [--header NAME] [--dry-run]\n\nSet up a key with only its site; its value is added later with\n`smk NAME \"value\"`. Never takes a value: anything that isn't a site is refused.\nRun it again to change the site, until the key has a value.\n\n{SITES}\n{USING}\n{LIMITS}"
         ),
         "set" => format!(
-            "smk set NAME \"value\" [\"site\"] [--dry-run]\nsmk set NAME - [\"site\"] < file\n\nAdd a key's value. Same as `smk NAME \"value\"`, but the value is never taken for a\nsite. The site can be left out if the key already has one (smk reserve) or has\na known name like OPENAI_API_KEY.\n\n{SITES}"
+            "smk set NAME [- \"site\"]\nsmk set NAME \"value\" [\"site\"] [--dry-run]\nsmk set NAME - [\"site\"] < file\n\nAdd a key's value. With no value, in a terminal, it asks you to paste it and\ndoesn't show it, so it never appears in a command line, your shell's history or\nthe terminal's scrollback. Run by a program, `-` reads it from stdin instead. Same as\n`smk NAME \"value\"`, but the value is never taken for a site.\nThe site can be left out if the key already has one (smk reserve) or has a\nknown name like OPENAI_API_KEY.\n\n{SITES}"
         ),
         "list" | "ls" => "smk list [--json]\n\nNames, sites and dates, never values. NO VALUE: set up with its site, waiting\nfor its value. --json: [{\"name\", \"sites\", \"updated\", \"pending\", \"tampered\",\n\"spots\", \"asks\"}]. spots: places the key may go besides the standard ones.\nasks: places a program tried, waiting for the user in the window (smk ui).\n".into(),
         "import" => "smk import FILE... [NAME=site...] [--dry-run] [--clear]\nsmk import --find [DIR] [NAME=site...] [--dry-run] [--clear]\n\nAdd every key from dotenv files. Keys already in the vault are left alone.\n  NAME=site   the site for a name smk doesn't know\n  --find      search DIR (default: here) for dotenv files\n  --dry-run   show what would be added, change nothing\n  --clear     then replace each added value in the file with smk:NAME\n".into(),
@@ -325,6 +327,19 @@ fn interactive() -> bool {
     std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
 }
 
+/// A value pasted in the terminal, not shown, so it is never in a command
+/// line, the shell's history or the scrollback.
+fn ask_value(name: &str) -> Result<String> {
+    eprint!("Paste the value of {name} (not shown), then Enter: ");
+    let _ = std::io::stderr().flush();
+    let Some(v) = platform::read_hidden() else {
+        return Err(format!(
+            "nothing saved. This terminal can't hide what you type: add {name} in the Smokescreen window (smk ui), or pipe it in: smk {name} - < file"
+        ));
+    };
+    Ok(v.trim().to_string())
+}
+
 /// Everything piped in on stdin, without its final line break.
 fn read_value() -> Result<String> {
     let mut buf = String::new();
@@ -415,7 +430,7 @@ fn add(name: &str, rest: &[String], given: Given) -> Result<()> {
                 .to_string());
         }
         println!(
-            "{name} will only be sent to {}{}. Add its value: smk {name} \"<the key>\"",
+            "{name} will only be sent to {}{}. Add its value, pasted where it isn't shown: smk set {name}",
             sites_of(&v),
             spots::described(&spots)
         );
@@ -449,7 +464,7 @@ fn add(name: &str, rest: &[String], given: Given) -> Result<()> {
                 spots.extend(given);
                 spots = spots::settle(&sites, &spots)?;
                 if !dry_run
-                    && typed != "-"
+                    && (typed != "-" || interactive())
                     && std::io::stdin().is_terminal()
                     && !confirm(name, &sites, &spots)?
                 {
@@ -475,7 +490,9 @@ fn add(name: &str, rest: &[String], given: Given) -> Result<()> {
         );
         return Ok(());
     }
-    let value = if typed == "-" {
+    let value = if typed == "-" && interactive() {
+        ask_value(name)?
+    } else if typed == "-" {
         read_value()?
     } else {
         typed.to_string()
@@ -578,6 +595,8 @@ fn value_and_site<'a>(
         ));
     }
     match (given, args.as_slice()) {
+        // `smk set NAME`: asked for in the terminal, not shown.
+        (Given::Value, []) => Ok((Some("-"), None)),
         (_, []) => Err(usage.into()),
         (Given::Sites, [a]) if is_site(a) => Ok((None, Some(a))),
         (Given::Sites, [_]) => Err(not_a_site()),
@@ -1036,7 +1055,7 @@ fn status() -> Result<()> {
             if v["unlocked"].as_bool() == Some(true) {
                 "ready (programs can use keys)"
             } else {
-                "keys off until you type your passphrase in the Smokescreen window (after login or a pause)"
+                "keys off until you unlock: smk unlock in your own terminal, or your passphrase in the Smokescreen window"
             }
         ),
         None => println!("safe:   not running (smk start)"),
