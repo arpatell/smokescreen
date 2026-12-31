@@ -34,4 +34,4 @@ CI runs all of this on every pull request. A change to the safe, the proxy, the 
 
 ## Releasing
 
-In GitHub: **Actions > Release > Run workflow**, from `main`, and pick which part of the version goes up: `patch` for fixes (1.1.0 to 1.1.1), `minor` for new features (1.1.0 to 1.2.0), `major` for changes that break how smk is used (1.1.0 to 2.0.0). It builds what is on `main` at that moment, tags it, and publishes the release with its checksums and signed build provenance. Nothing needs committing first.
+In GitHub: **Actions > Release > Run workflow** (it runs from `main`). Leave it on `auto` and it works out the version from the PRs merged since the last release: any PR labeled `breaking` makes it a major release (1.1.0 to 2.0.0), any labeled `enhancement` a minor one (1.1.0 to 1.2.0), otherwise a patch (1.1.0 to 1.1.1). It sets that version in `Cargo.toml` and `Cargo.lock` on `main` (a commit by github-actions), builds that commit, tags it, and publishes the release with its checksums and signed build provenance. So label a PR `enhancement` when it adds something, and `breaking` when it changes how smk is used.

@@ -1,17 +1,14 @@
 name: Release
 on:
-  # Actions > Release > Run workflow: releases what is on main now, as the
-  # next version after the last release. No version commit or tag needed.
+  # Actions > Release > Run workflow. It releases what is on main now as the
+  # next version, sets that version in Cargo.toml on main, and tags it.
   workflow_dispatch:
     inputs:
       bump:
-        description: "Which part of the version goes up: patch (fixes, 1.1.0 > 1.1.1), minor (new features, 1.1.0 > 1.2.0) or major (changes that break how smk is used, 1.1.0 > 2.0.0)"
+        description: "Leave on auto: worked out from the PRs merged since the last release (label breaking: major, enhancement: minor, anything else: patch). Or choose one."
         type: choice
-        options: [patch, minor, major]
-        default: patch
-  # Pushing a tag like v1.2.3 still releases that commit as that version.
-  push:
-    tags: ["v*"]
+        options: [auto, patch, minor, major]
+        default: auto
 
 # Actions are pinned to commits: a moved tag can't change what builds smk.
 permissions:
@@ -25,40 +22,64 @@ concurrency:
 jobs:
   version:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write        # the version commit on main
+      pull-requests: read    # the labels of what is being released
     outputs:
       tag: ${{ steps.v.outputs.tag }}
+      sha: ${{ steps.commit.outputs.sha }}
     steps:
+      - name: Only from main
+        if: github.ref != 'refs/heads/main'
+        run: echo "::error::Releases are made from main (Use workflow from - main)" && exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          persist-credentials: false
+          ref: main
           fetch-depth: 0
       - id: v
         env:
-          EVENT: ${{ github.event_name }}
           BUMP: ${{ inputs.bump }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          if [ "$EVENT" = push ]; then
-            tag="$GITHUB_REF_NAME"
-          else
-            if [ "$GITHUB_REF" != refs/heads/main ]; then
-              echo "::error::Run this from main (Use workflow from: main)"; exit 1
-            fi
-            last=$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n1)
-            IFS=. read -r major minor patch <<< "${last#v}"
-            case "$BUMP" in
-              major) tag="v$((major + 1)).0.0" ;;
-              minor) tag="v$major.$((minor + 1)).0" ;;
-              *)     tag="v$major.$minor.$((patch + 1))" ;;
-            esac
-            if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
-              echo "::error::$tag already exists"; exit 1
-            fi
-            echo "Last release: $last; this one: $tag ($BUMP), from $(git rev-parse --short HEAD)"
+          last=$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n1)
+          if [ -z "$(git rev-list "$last"..HEAD)" ]; then
+            echo "::error::Nothing new on main since $last"; exit 1
           fi
-          if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::$tag is not a version like v1.2.3"; exit 1
+          if [ "$BUMP" = auto ]; then
+            BUMP=patch
+            for sha in $(git rev-list "$last"..HEAD); do
+              labels=$(gh api "repos/$GITHUB_REPOSITORY/commits/$sha/pulls" --jq '.[].labels[].name')
+              if grep -qx breaking <<< "$labels"; then BUMP=major; break; fi
+              if grep -qx enhancement <<< "$labels"; then BUMP=minor; fi
+            done
           fi
+          IFS=. read -r major minor patch <<< "${last#v}"
+          case "$BUMP" in
+            major) tag="v$((major + 1)).0.0" ;;
+            minor) tag="v$major.$((minor + 1)).0" ;;
+            *)     tag="v$major.$minor.$((patch + 1))" ;;
+          esac
+          if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            echo "::error::$tag already exists"; exit 1
+          fi
+          echo "Last release $last; this one $tag ($BUMP)" | tee -a "$GITHUB_STEP_SUMMARY"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      # Cargo.toml and Cargo.lock on main get the new version. Already there
+      # (a run that failed after this step): nothing to commit.
+      - id: commit
+        env:
+          TAG: ${{ steps.v.outputs.tag }}
+        run: |
+          v="${TAG#v}"
+          perl -0pi -e 's/^version = "[^"]*"/version = "'"$v"'"/m' Cargo.toml
+          perl -0pi -e 's/(name = "smokescreen"\r?\nversion = ")[^"]*/${1}'"$v"'/' Cargo.lock
+          if ! git diff --quiet; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit -am "Release $TAG"
+            git push origin HEAD:main
+          fi
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
   build:
     needs: version
@@ -78,20 +99,11 @@ jobs:
     # Until macOS and Linux are supported, a release ships whatever built.
     continue-on-error: ${{ !startsWith(matrix.os, 'windows') }}
     steps:
+      # The version commit, which is what was released.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.version.outputs.sha }}
           persist-credentials: false
-      # The release's version is what `smk --version` prints; the one in the
-      # repo's Cargo.toml isn't updated for each release.
-      - name: Set version
-        shell: bash
-        env:
-          TAG: ${{ needs.version.outputs.tag }}
-        run: |
-          v="${TAG#v}"
-          perl -0pi -e 's/^version = "[^"]*"/version = "'"$v"'"/m' Cargo.toml
-          perl -0pi -e 's/(name = "smokescreen"\r?\nversion = ")[^"]*/${1}'"$v"'/' Cargo.lock
-          grep -m1 '^version' Cargo.toml
       - run: rustup target add ${{ matrix.target }}
       - run: cargo build --release --locked --target ${{ matrix.target }}
       - name: Stage binary
@@ -133,9 +145,10 @@ jobs:
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: dist/smk-*
-      # Creates the tag on the commit that was built, if it isn't there yet.
+      # Creates the tag on the commit that was built.
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.version.outputs.tag }}
-        run: gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$TAG" --generate-notes
+          SHA: ${{ needs.version.outputs.sha }}
+        run: gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --target "$SHA" --title "$TAG" --generate-notes
