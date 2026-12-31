@@ -8,10 +8,7 @@ import shutil; shutil.rmtree(fake, ignore_errors=True); (fake / 'AppData').mkdir
 # The safe cleans the history files of its own user: a throwaway one here.
 s = Smk(E2E, 'confirm', 47961, capture=True, extra={'USERPROFILE': str(fake), 'APPDATA': str(fake / 'AppData')})
 import atexit; atexit.register(lambda: s.kill())
-s.run('ui'); h = s.hwnd(); time.sleep(1.5)
-for _ in range(3):
-    post_text(h, 'correct-horse-9\tcorrect-horse-9\n')
-    if s.wait(lambda: (s.status() or {}).get('unlocked'), 5): break
+h = create_vault(s)
 env = s.env
 VAL = 'confirm-dummy-value-3'
 hist = fake / '.bash_history'

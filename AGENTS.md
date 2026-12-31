@@ -20,7 +20,7 @@ Smokescreen (`smk`) lets the user's programs and agents (you) use API keys by **
 - Never print, `cat`, grep or otherwise read the values in dotenv files. Let `smk import` read them.
 - Don't put a value in a command argument when you can avoid it: use `smk import`, or pipe from a file the user pointed you at, `smk NAME - "api.example.com" < file`.
 - You may add keys and import. You cannot replace, delete or redirect an existing key: `smk rotate`, `smk rm`, `smk sites` and `smk reveal` only open the window for the user. Tell the user what to approve.
-- If a command says the safe needs unlocking, ask the user to type their passphrase in the Smokescreen window. Don't retry in a loop.
+- If a command says the safe needs unlocking, ask the user to type their passphrase in the Smokescreen window, or to run `smk unlock` in a terminal of their own. Never run `smk unlock` yourself and never ask them to type the passphrase to you. Don't retry in a loop.
 
 ## Set up a key for the user (site now, value later)
 

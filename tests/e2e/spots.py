@@ -4,10 +4,7 @@ sys.path.insert(0, __import__('os').path.dirname(__import__('os').path.abspath(_
 from smklib import *
 s = Smk(E2E, 'spots', 47973, capture=True)
 import atexit; atexit.register(lambda: s.kill())
-s.run('ui'); h = s.hwnd(); time.sleep(1.5)
-for _ in range(3):
-    post_text(h, 'correct-horse-9\tcorrect-horse-9\n')
-    if s.wait(lambda: (s.status() or {}).get('unlocked'), 5): break
+h = create_vault(s)
 HV, UV = 'spot-dummy-value-1', '123456:Url-dummy_value-2'
 
 def keys(): return {k['name']: k for k in json.loads(s.run('list', '--json')[1])}

@@ -109,8 +109,17 @@ pub fn lock_cli() -> Result<()> {
 
 pub use imp::{
     autostart_install, autostart_remove, cursor_in_window, input_from_person, is_physical_device,
-    listener_is_genuine, set_global_env, spawn_detached, trusted_smk_certs, untrust_hash,
+    listener_is_genuine, read_hidden, set_global_env, spawn_detached, trusted_smk_certs,
+    untrust_hash,
 };
+
+/// The line `read_hidden` read, without its line break.
+fn typed_line(raw: String) -> Option<zeroize::Zeroizing<String>> {
+    let raw = zeroize::Zeroizing::new(raw);
+    Some(zeroize::Zeroizing::new(
+        raw.trim_end_matches(['\r', '\n']).to_string(),
+    ))
+}
 
 #[cfg(any(windows, target_os = "macos"))]
 pub use imp::exclude_from_capture;
@@ -121,6 +130,42 @@ pub use imp::{path_add, path_remove};
 #[cfg(windows)]
 mod imp {
     use super::*;
+
+    /// One line typed in this console, not shown on screen. None: Ctrl+C,
+    /// or stdin is not a console (a pipe, a file, an agent's tool).
+    pub fn read_hidden() -> Option<zeroize::Zeroizing<String>> {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use windows_sys::Win32::System::Console::{
+            ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE,
+            SetConsoleCtrlHandler, SetConsoleMode,
+        };
+        static MODE: AtomicU32 = AtomicU32::new(0);
+        // Ctrl+C ends smk as usual, but not with the console left silent.
+        unsafe extern "system" fn restore(_: u32) -> i32 {
+            unsafe {
+                SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), MODE.load(Ordering::SeqCst));
+            }
+            0
+        }
+        unsafe {
+            let h = GetStdHandle(STD_INPUT_HANDLE);
+            let mut mode = 0;
+            if h.is_null() || GetConsoleMode(h, &mut mode) == 0 {
+                return None;
+            }
+            MODE.store(mode, Ordering::SeqCst);
+            SetConsoleCtrlHandler(Some(restore), 1);
+            SetConsoleMode(h, (mode & !ENABLE_ECHO_INPUT) | ENABLE_LINE_INPUT);
+            let mut line = String::new();
+            let read = std::io::stdin().read_line(&mut line);
+            SetConsoleMode(h, mode);
+            SetConsoleCtrlHandler(Some(restore), 0);
+            eprintln!();
+            read.ok()?;
+            typed_line(line)
+        }
+    }
+
     use std::ffi::{OsStr, c_void};
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{CloseHandle, HWND, INVALID_HANDLE_VALUE, LocalFree};
@@ -819,33 +864,93 @@ mod imp {
         )
     }
 
+    fn xml_escape(s: &str) -> String {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+            .replace('\'', "&apos;")
+    }
+
+    /// The startup task, started by Task Scheduler as soon as you log in.
+    /// Every program pointed at the safe (HTTPS_PROXY) can reach no site at
+    /// all until the safe runs, and Windows holds back the login (Run) entries
+    /// for a minute or more after login. `schtasks /sc onlogon` needs
+    /// administrator rights; the same task given as XML does not.
+    fn task_xml(exe: &std::path::Path) -> String {
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let user = match (std::env::var("USERDOMAIN"), std::env::var("USERNAME")) {
+            (Ok(d), Ok(u)) if !d.is_empty() => format!("{d}\\{u}"),
+            (_, Ok(u)) => u,
+            _ => String::new(),
+        };
+        let user = xml_escape(&user);
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>Starts the Smokescreen safe when you log in.</Description></RegistrationInfo>
+  <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId></LogonTrigger></Triggers>
+  <Principals><Principal id="Author"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>5</Priority>
+  </Settings>
+  <Actions Context="Author"><Exec><Command>{}\System32\conhost.exe</Command><Arguments>--headless "{}" __launch</Arguments></Exec></Actions>
+</Task>
+"#,
+            xml_escape(&root),
+            xml_escape(&exe.display().to_string())
+        )
+    }
+
     pub fn autostart_install(exe: &std::path::Path) -> Result<()> {
-        // An on-demand task: Task Scheduler (not any program of yours) starts the
-        // launcher, so no agent's process is ever the safe's parent.
-        let action = launch_command(exe);
-        let out = quiet("schtasks")
-            .args([
-                "/create",
-                "/tn",
-                TASK,
-                "/sc",
-                "ONCE",
-                "/sd",
-                "01/01/2000",
-                "/st",
-                "00:00",
-                "/tr",
-                &action,
-                "/f",
-            ])
-            .output()
-            .map_err(|e| format!("cannot run schtasks: {e}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "could not create the startup task: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
+        // Task Scheduler (not any program of yours) starts the launcher, so no
+        // agent's process is ever the safe's parent. `smk start` runs it too.
+        let file = crate::vault::home().join("startup-task.xml");
+        let mut bytes = vec![0xFF, 0xFE]; // UTF-16LE with its byte-order mark
+        for u in task_xml(exe).encode_utf16() {
+            bytes.extend_from_slice(&u.to_le_bytes());
         }
+        let at_logon = std::fs::write(&file, &bytes).is_ok()
+            && quiet("schtasks")
+                .args(["/create", "/tn", TASK, "/xml"])
+                .arg(&file)
+                .arg("/f")
+                .output()
+                .is_ok_and(|o| o.status.success());
+        if !at_logon {
+            // An on-demand task, as before: the login entry below still
+            // starts the safe, only later.
+            let action = launch_command(exe);
+            let out = quiet("schtasks")
+                .args([
+                    "/create",
+                    "/tn",
+                    TASK,
+                    "/sc",
+                    "ONCE",
+                    "/sd",
+                    "01/01/2000",
+                    "/st",
+                    "00:00",
+                    "/tr",
+                    &action,
+                    "/f",
+                ])
+                .output()
+                .map_err(|e| format!("cannot run schtasks: {e}"))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "could not create the startup task: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+        }
+        // Kept as a second way in: the launcher does nothing if the safe is
+        // already running.
         reg_set(RUN_KEY, TASK, Some(&launch_command(exe)))
     }
 
@@ -1021,6 +1126,46 @@ mod imp {
     mod tests {
         use super::*;
 
+        /// The startup task as smk writes it registers without administrator
+        /// rights, and as a logon task. Registers a scratch task, then removes
+        /// it. `cargo test task_xml -- --ignored` (changes Task Scheduler).
+        #[test]
+        #[ignore]
+        fn task_xml_registers_as_a_logon_task() {
+            let dir = std::env::temp_dir().join("smk-task-test");
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join("task.xml");
+            let mut bytes = vec![0xFF, 0xFE];
+            for u in
+                task_xml(std::path::Path::new(r"C:\Program Files\x & y\smk.exe")).encode_utf16()
+            {
+                bytes.extend_from_slice(&u.to_le_bytes());
+            }
+            std::fs::write(&file, &bytes).unwrap();
+            let name = "SmokescreenTaskTest";
+            let out = std::process::Command::new("schtasks")
+                .args(["/create", "/tn", name, "/xml"])
+                .arg(&file)
+                .arg("/f")
+                .output()
+                .unwrap();
+            let query = std::process::Command::new("schtasks")
+                .args(["/query", "/tn", name, "/fo", "list", "/v"])
+                .output()
+                .unwrap();
+            let _ = std::process::Command::new("schtasks")
+                .args(["/delete", "/tn", name, "/f"])
+                .output();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let q = String::from_utf8_lossy(&query.stdout);
+            assert!(q.contains("At logon time"), "{q}");
+            assert!(q.contains(r"x & y\smk.exe"), "{q}");
+        }
+
         #[test]
         fn path_keeps_expandable_entries() {
             // A scratch key, never the real Environment key.
@@ -1060,6 +1205,41 @@ mod imp {
 #[cfg(unix)]
 mod imp {
     use super::*;
+
+    /// One line typed in this terminal, not shown on screen. None: Ctrl+C,
+    /// or stdin is not a terminal.
+    pub fn read_hidden() -> Option<zeroize::Zeroizing<String>> {
+        static OLD: std::sync::OnceLock<libc::termios> = std::sync::OnceLock::new();
+        // Ctrl+C ends smk as usual, but not with the terminal left silent.
+        extern "C" fn restore(_: libc::c_int) {
+            if let Some(old) = OLD.get() {
+                unsafe { libc::tcsetattr(0, libc::TCSANOW, old) };
+            }
+            unsafe { libc::_exit(130) };
+        }
+        unsafe {
+            let mut old: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(0, &mut old) != 0 {
+                return None;
+            }
+            let _ = OLD.set(old);
+            let before = libc::signal(
+                libc::SIGINT,
+                restore as extern "C" fn(libc::c_int) as libc::sighandler_t,
+            );
+            let mut quiet = old;
+            quiet.c_lflag &= !libc::ECHO;
+            quiet.c_lflag |= libc::ICANON;
+            libc::tcsetattr(0, libc::TCSANOW, &quiet);
+            let mut line = String::new();
+            let read = std::io::stdin().read_line(&mut line);
+            libc::tcsetattr(0, libc::TCSANOW, &old);
+            libc::signal(libc::SIGINT, before);
+            eprintln!();
+            read.ok()?;
+            typed_line(line)
+        }
+    }
 
     pub fn lock_process(_new_objects: bool) -> Result<()> {
         unsafe {

@@ -5,10 +5,7 @@ from smklib import *
 import ctypes
 s = Smk(E2E, 'certs', 47981, capture=True)
 import atexit; atexit.register(lambda: s.kill())
-s.run('ui'); h = s.hwnd(); time.sleep(1.5)
-for _ in range(3):
-    post_text(h, 'correct-horse-9\tcorrect-horse-9\n')
-    if s.wait(lambda: (s.status() or {}).get('unlocked'), 5): break
+h = create_vault(s)
 check('unlocked', (s.status() or {}).get('unlocked'))
 before_store = subprocess.run(['powershell', '-NoProfile', '-Command', "(Get-ChildItem Cert:\\CurrentUser\\Root).Count"], capture_output=True, text=True).stdout.strip()
 s.run('A_KEY', 'a-dummy-value-111', 'httpbin.org')
