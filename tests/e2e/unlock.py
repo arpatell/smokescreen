@@ -6,10 +6,7 @@ from winpty import PtyProcess
 s = Smk(E2E, 'unlock', 47975, capture=True)
 import atexit; atexit.register(lambda: s.kill())
 PASS = 'correct-horse-9'
-s.run('ui'); h = s.hwnd(); time.sleep(1.5)
-for _ in range(3):
-    post_text(h, PASS + '\t' + PASS + '\n')
-    if s.wait(lambda: (s.status() or {}).get('unlocked'), 5): break
+create_vault(s, PASS)
 s.run('API_KEY', 'unlock-dummy-value-1', 'httpbin.org')
 # Start again: locked, the window asking for the passphrase.
 s.run('stop'); s.wait(lambda: s.status() is None, 10); s.run('start')

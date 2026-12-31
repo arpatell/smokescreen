@@ -169,6 +169,22 @@ def post_text(hwnd, s, delay=0.015):
     time.sleep(0.2)
 
 
+def create_vault(s, pw='correct-horse-9', tries=4):
+    """Choose the passphrase in a new safe's window; returns the window. On a
+    busy runner a try can miss keys: closing the window clears what it got,
+    so each new try starts on empty fields."""
+    for i in range(tries):
+        s.run('ui')
+        h = s.hwnd(timeout=15)
+        time.sleep(1.5 + i)
+        post_text(h, pw + '\t' + pw + '\n')
+        if s.wait(lambda: (s.status() or {}).get('unlocked'), 10):
+            return h
+        user32.PostMessageW(h, 0x0010, 0, 0)   # WM_CLOSE: hide it, emptying its fields
+        s.wait(lambda: not user32.IsWindowVisible(h), 5)
+    return h
+
+
 def scale(hwnd):
     return user32.GetDpiForWindow(hwnd) / 96.0
 
