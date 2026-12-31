@@ -5,11 +5,9 @@ from smklib import *
 s = Smk(E2E, 'certpop', 47985, capture=True, extra={'SMK_E2E_RENEW_AFTER': '20'})
 import atexit; atexit.register(lambda: s.kill())
 def unlock(first):
-    hh = s.hwnd(timeout=15); time.sleep(1.5)
-    for _ in range(3):
-        post_text(hh, 'correct-horse-9\tcorrect-horse-9\n' if first else 'correct-horse-9\n')
-        if s.wait(lambda: (s.status() or {}).get('unlocked'), 5): return hh
-s.run('ui'); h = unlock(True)
+    hh = create_vault(s) if first else unlock_window(s)
+    return hh if (s.status() or {}).get('unlocked') else None
+h = unlock(True)
 check('unlocked', h)
 sites = [('HELIUS_API_KEY', 'mainnet.helius-rpc.com'), ('OPENAI_API_KEY', 'api.openai.com'),
          ('ANTHROPIC_API_KEY', 'api.anthropic.com'), ('STRIPE_SECRET_KEY', 'api.stripe.com'),

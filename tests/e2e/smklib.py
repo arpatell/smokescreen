@@ -170,14 +170,24 @@ def post_text(hwnd, s, delay=0.015):
 
 
 def create_vault(s, pw='correct-horse-9', tries=4):
-    """Choose the passphrase in a new safe's window; returns the window. On a
-    busy runner a try can miss keys: closing the window clears what it got,
-    so each new try starts on empty fields."""
+    """Choose the passphrase in a new safe's window; returns the window."""
+    return type_passphrase(s, pw + '\t' + pw + '\n', tries)
+
+
+def unlock_window(s, pw='correct-horse-9', tries=4):
+    """Unlock a test-build safe in its window; returns the window."""
+    return type_passphrase(s, pw + '\n', tries)
+
+
+def type_passphrase(s, text, tries=4):
+    """Type into the window until the safe is unlocked. On a busy runner a
+    try can miss keys: closing the window clears what it got, so each new
+    try starts on empty fields."""
     for i in range(tries):
         s.run('ui')
         h = s.hwnd(timeout=15)
         time.sleep(1.5 + i)
-        post_text(h, pw + '\t' + pw + '\n')
+        post_text(h, text)
         if s.wait(lambda: (s.status() or {}).get('unlocked'), 10):
             return h
         user32.PostMessageW(h, 0x0010, 0, 0)   # WM_CLOSE: hide it, emptying its fields
