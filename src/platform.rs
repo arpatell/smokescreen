@@ -1223,7 +1223,10 @@ mod imp {
                 return None;
             }
             let _ = OLD.set(old);
-            let before = libc::signal(libc::SIGINT, restore as libc::sighandler_t);
+            let before = libc::signal(
+                libc::SIGINT,
+                restore as extern "C" fn(libc::c_int) as libc::sighandler_t,
+            );
             let mut quiet = old;
             quiet.c_lflag &= !libc::ECHO;
             quiet.c_lflag |= libc::ICANON;
