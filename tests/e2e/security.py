@@ -34,12 +34,8 @@ atexit.register(lambda: [x.kill() for x in cleanup])
 
 def unlock_with_posted(smk, h):
     """Unlock a test-build window with posted keys; wait until it is unlocked."""
-    time.sleep(1.5)
-    for _ in range(3):   # posted keys on a window that just opened sometimes need a second try
-        post_text(h, PASSPHRASE + '\n')
-        if smk.wait(lambda: (smk.status() or {}).get('unlocked'), 5):
-            return True
-    return False
+    unlock_window(smk, PASSPHRASE)
+    return bool((smk.status() or {}).get('unlocked'))
 
 
 def opens(pid, right):
@@ -166,14 +162,7 @@ def lock_close_xy(h):
 # 0. A vault with one key, made with the test build (it accepts our input).
 prep = Smk(E2E, 'sec', 47931, capture=True)
 cleanup.append(prep)
-prep.run('ui')
-h = prep.hwnd()
-time.sleep(1.5)
-# Posted keys on a window that just opened sometimes need a second try.
-for _ in range(3):
-    post_text(h, f'{PASSPHRASE}\t{PASSPHRASE}\n')
-    if prep.wait(lambda: (prep.status() or {}).get('unlocked'), 5):
-        break
+h = create_vault(prep, PASSPHRASE)
 prep.run('BEARER_KEY', VALUE, 'httpbin.org')
 prep.run('OTHER_KEY', 'ok-real-dummy-5520', 'httpbin.org')
 check('setup: vault with keys made by the test build', 'BEARER_KEY' in prep.run('list')[1])
