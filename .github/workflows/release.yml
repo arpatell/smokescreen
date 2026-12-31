@@ -1,5 +1,15 @@
 name: Release
 on:
+  # Actions > Release > Run workflow: releases what is on main now, as the
+  # next version after the last release. No version commit or tag needed.
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Which part of the version goes up: patch (fixes, 1.1.0 > 1.1.1), minor (new features, 1.1.0 > 1.2.0) or major (changes that break how smk is used, 1.1.0 > 2.0.0)"
+        type: choice
+        options: [patch, minor, major]
+        default: patch
+  # Pushing a tag like v1.2.3 still releases that commit as that version.
   push:
     tags: ["v*"]
 
@@ -7,8 +17,51 @@ on:
 permissions:
   contents: read
 
+# One release at a time, and none cut short.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.v.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: v
+        env:
+          EVENT: ${{ github.event_name }}
+          BUMP: ${{ inputs.bump }}
+        run: |
+          if [ "$EVENT" = push ]; then
+            tag="$GITHUB_REF_NAME"
+          else
+            if [ "$GITHUB_REF" != refs/heads/main ]; then
+              echo "::error::Run this from main (Use workflow from: main)"; exit 1
+            fi
+            last=$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n1)
+            IFS=. read -r major minor patch <<< "${last#v}"
+            case "$BUMP" in
+              major) tag="v$((major + 1)).0.0" ;;
+              minor) tag="v$major.$((minor + 1)).0" ;;
+              *)     tag="v$major.$minor.$((patch + 1))" ;;
+            esac
+            if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+              echo "::error::$tag already exists"; exit 1
+            fi
+            echo "Last release: $last; this one: $tag ($BUMP), from $(git rev-parse --short HEAD)"
+          fi
+          if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::$tag is not a version like v1.2.3"; exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: version
     strategy:
       fail-fast: false
       matrix:
@@ -28,6 +81,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # The release's version is what `smk --version` prints; the one in the
+      # repo's Cargo.toml isn't updated for each release.
+      - name: Set version
+        shell: bash
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          v="${TAG#v}"
+          perl -0pi -e 's/^version = "[^"]*"/version = "'"$v"'"/m' Cargo.toml
+          perl -0pi -e 's/(name = "smokescreen"\r?\nversion = ")[^"]*/${1}'"$v"'/' Cargo.lock
+          grep -m1 '^version' Cargo.toml
       - run: rustup target add ${{ matrix.target }}
       - run: cargo build --release --locked --target ${{ matrix.target }}
       - name: Stage binary
@@ -49,7 +113,7 @@ jobs:
           path: dist/${{ matrix.asset }}
 
   release:
-    needs: build
+    needs: [version, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -69,7 +133,9 @@ jobs:
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: dist/smk-*
+      # Creates the tag on the commit that was built, if it isn't there yet.
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
+          TAG: ${{ needs.version.outputs.tag }}
+        run: gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$TAG" --generate-notes

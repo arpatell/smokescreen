@@ -31,3 +31,7 @@ CI runs all of this on every pull request. A change to the safe, the proxy, the 
 - The `e2e` feature (synthetic input, a fast passphrase work factor) is for tests only and must never be needed by a release build.
 - Keep dependencies few. New ones are checked against the RustSec advisory database in CI.
 - Plain, direct wording in the CLI, the window and the docs.
+
+## Releasing
+
+In GitHub: **Actions > Release > Run workflow**, from `main`, and pick which part of the version goes up: `patch` for fixes (1.1.0 to 1.1.1), `minor` for new features (1.1.0 to 1.2.0), `major` for changes that break how smk is used (1.1.0 to 2.0.0). It builds what is on `main` at that moment, tags it, and publishes the release with its checksums and signed build provenance. Nothing needs committing first.
