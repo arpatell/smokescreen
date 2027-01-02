@@ -151,12 +151,12 @@ fn help() -> String {
 
   These open the Smokescreen window and need your passphrase there:
   smk reveal NAME             show a value
-  smk rotate NAME             replace a value
   smk sites NAME              change where a key may be sent
   smk rm NAME                 delete a key
   smk ui                      open the window
 
   smk unlock                  type your passphrase here (hidden) so programs can use keys
+  smk rotate NAME             replace a value: your passphrase, then the value, both hidden
   smk status | start | stop   the safe (the background process holding keys)
   smk agents                  tell your AI agents about smk: adds a short note to
                               their global rules (--remove takes it out)
@@ -212,7 +212,7 @@ fn help_for(command: &str) -> Option<String> {
         "list" | "ls" => "smk list [--json]\n\nNames, sites and dates, never values. NO VALUE: set up with its site, waiting\nfor its value. --json: [{\"name\", \"sites\", \"updated\", \"pending\", \"tampered\",\n\"spots\", \"asks\"}]. spots: places the key may go besides the standard ones.\nasks: places a program tried, waiting for the user in the window (smk ui).\n".into(),
         "import" => "smk import FILE... [NAME=site...] [--dry-run] [--clear]\nsmk import --find [DIR] [NAME=site...] [--dry-run] [--clear]\n\nAdd every key from dotenv files. Keys already in the vault are left alone.\n  NAME=site   the site for a name smk doesn't know\n  --find      search DIR (default: here) for dotenv files\n  --dry-run   show what would be added, change nothing\n  --clear     then replace each added value in the file with smk:NAME\n".into(),
         "reveal" => "smk reveal NAME\n\nOpens the Smokescreen window, which shows the value after your passphrase.\n".into(),
-        "rotate" => "smk rotate NAME\n\nOpens the Smokescreen window to replace the value, after your passphrase.\n".into(),
+        "rotate" => "smk rotate NAME\n\nReplaces the key's value; its sites stay the same. In your own terminal it asks\nfor your passphrase, then the new value, and shows neither. Run by a program\n(or piped), it opens the Smokescreen window instead.\n".into(),
         "sites" => "smk sites NAME\n\nOpens the Smokescreen window to change where a key may be sent, after your\npassphrase. For a key without a value yet, use: smk reserve NAME \"site\"\n".into(),
         "rm" | "delete" => "smk rm NAME\n\nOpens the Smokescreen window to delete a key, after your passphrase.\n".into(),
         "ui" | "open" => "smk ui\n\nOpens the Smokescreen window.\n".into(),
@@ -1028,8 +1028,68 @@ fn open_action(action: &str, rest: &[String]) -> Result<()> {
             "{name} is not in the vault. Add it: smk {name} \"value\" \"site\""
         ));
     }
+    if action == "rotate" && interactive() {
+        return rotate(name);
+    }
     open_window(action, name)?;
     println!("Opened the Smokescreen window: {action} {name} after your passphrase.");
+    Ok(())
+}
+
+/// `smk rotate NAME` in a terminal a person types in: the passphrase, then
+/// the new value, neither shown. The key keeps its sites.
+fn rotate(name: &str) -> Result<()> {
+    let key = keys()?.into_iter().find(|k| k["name"] == name);
+    let sites: Vec<String> = key
+        .as_ref()
+        .and_then(|k| k["sites"].as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|s| s.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    if key
+        .as_ref()
+        .is_some_and(|k| k["tampered"].as_bool() == Some(true))
+        || sites.is_empty()
+    {
+        open_window("rotate", name)?;
+        return Err(format!(
+            "{name} needs fixing in the Smokescreen window, which just opened"
+        ));
+    }
+    eprintln!(
+        "Replacing the value of {name}. It stays sent only to {}.",
+        sites.join(", ")
+    );
+    eprint!("Passphrase (not shown as you type): ");
+    let _ = std::io::stderr().flush();
+    let Some(pass) = platform::read_hidden() else {
+        open_window("rotate", name)?;
+        return Err("nothing changed. In this terminal smk can't hide what you type: replace it in the Smokescreen window, which just opened.".into());
+    };
+    if pass.is_empty() {
+        return Err("nothing typed, nothing changed".into());
+    }
+    let value = ask_value(name)?;
+    if value.is_empty() {
+        return Err("nothing pasted, nothing changed".into());
+    }
+    let (code, v) = send_values(
+        "/smk/rotate",
+        &json!({ "name": name, "passphrase": pass.as_str(), "value": value }),
+    )?;
+    if code != 200 {
+        return Err(v["error"]
+            .as_str()
+            .unwrap_or("the safe refused")
+            .to_string());
+    }
+    println!("Replaced the value of {name}. Programs send the new one from their next request.");
+    if v["unlocked"].as_bool() == Some(true) {
+        println!("Your passphrase also unlocked the safe: programs can use keys.");
+    }
     Ok(())
 }
 
