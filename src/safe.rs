@@ -749,7 +749,7 @@ impl Safe {
     }
 
     /// Replace a key's value, sites and/or spots. Only called from the
-    /// approval window.
+    /// window, and for a value from `smk rotate` after the passphrase.
     pub fn replace(
         &self,
         name: &str,
@@ -1406,31 +1406,31 @@ fn route(safe: &Arc<Safe>, method: &str, path: &str, body: &Value) -> (u16, Valu
         }
         // `smk unlock` in a terminal. It only lets programs use keys: the
         // window still asks for the passphrase itself before showing anything.
-        ("POST", "/smk/unlock") => {
-            let pass = Zeroizing::new(s("passphrase"));
-            if pass.is_empty() {
-                return err_json(400, "no passphrase");
+        ("POST", "/smk/unlock") => match passphrase(safe, &s("passphrase")) {
+            Ok(_) => (200, json!({ "unlocked": true })),
+            Err(refused) => refused,
+        },
+        // `smk rotate NAME` in a terminal: the passphrase, then the new value,
+        // both typed there. Without the passphrase nothing changes, so a
+        // program can't replace a key.
+        ("POST", "/smk/rotate") => {
+            let (name, value) = (s("name"), Zeroizing::new(s("value")));
+            if !vault::valid_name(&name) {
+                return err_json(400, &vault::bad_name(&name));
             }
-            let mut tries = safe.tries.lock().unwrap();
-            if let Some(secs) = tries.wait(Instant::now()) {
-                return err_json(429, &format!("too many wrong passphrases: wait {secs}s"));
+            if value.is_empty() {
+                return err_json(400, "no value");
             }
-            match safe.unlock(&SecretString::from(pass.to_string())) {
+            let was_locked = match passphrase(safe, &s("passphrase")) {
+                Ok(was_locked) => was_locked,
+                Err(refused) => return refused,
+            };
+            match safe.replace(&name, Some(&value), None, None) {
                 Ok(()) => {
-                    *tries = Tries::default();
-                    drop(tries);
-                    safe.notify(UiEvent::Unlocked);
-                    (200, json!({ "unlocked": true }))
+                    safe.notify(UiEvent::Changed);
+                    (200, json!({ "rotated": true, "unlocked": was_locked }))
                 }
-                Err(e) if e == "wrong passphrase" => {
-                    tries.failed(Instant::now());
-                    let left = match tries.wait(Instant::now()) {
-                        Some(secs) => format!("wait {secs}s before trying again"),
-                        None => format!("{} tries left", MAX_WRONG - tries.wrong),
-                    };
-                    err_json(403, &format!("wrong passphrase ({left})"))
-                }
-                Err(e) => err_json(500, &e),
+                Err(e) => err_json(400, &e),
             }
         }
         ("POST", "/smk/stop") => (200, json!({ "stopping": true })),
@@ -1439,6 +1439,42 @@ fn route(safe: &Arc<Safe>, method: &str, path: &str, body: &Value) -> (u16, Valu
 }
 
 /// `smk __safe`: lock this process first, then serve.
+/// Check a passphrase typed in a terminal, with the safe unlocking on it (as
+/// the window does). Wrong guesses slow down. Ok(true) if it was locked.
+fn passphrase(safe: &Safe, typed: &str) -> std::result::Result<bool, (u16, Value)> {
+    let pass = Zeroizing::new(typed.to_string());
+    if pass.is_empty() {
+        return Err(err_json(400, "no passphrase"));
+    }
+    let mut tries = safe.tries.lock().unwrap();
+    if let Some(secs) = tries.wait(Instant::now()) {
+        return Err(err_json(
+            429,
+            &format!("too many wrong passphrases: wait {secs}s"),
+        ));
+    }
+    let was_locked = !safe.is_unlocked();
+    match safe.unlock(&SecretString::from(pass.to_string())) {
+        Ok(()) => {
+            *tries = Tries::default();
+            drop(tries);
+            if was_locked {
+                safe.notify(UiEvent::Unlocked);
+            }
+            Ok(was_locked)
+        }
+        Err(e) if e == "wrong passphrase" => {
+            tries.failed(Instant::now());
+            let left = match tries.wait(Instant::now()) {
+                Some(secs) => format!("wait {secs}s before trying again"),
+                None => format!("{} tries left", MAX_WRONG - tries.wrong),
+            };
+            Err(err_json(403, &format!("wrong passphrase ({left})")))
+        }
+        Err(e) => Err(err_json(500, &e)),
+    }
+}
+
 pub fn run() -> Result<()> {
     platform::lock_process()?;
     let port = platform::port();

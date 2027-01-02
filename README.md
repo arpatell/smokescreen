@@ -85,7 +85,7 @@ $ python app.py                   # ...and the app still talks to OpenAI normall
 1. **The safe.** `smk` runs a small background process, *the safe*, which holds your keys. It locks itself so that no other program running as you can read its memory, inject code into it or debug it. You can still stop it at any time.
 2. **Placeholders everywhere.** Every program gets an environment variable per key, but its value is a placeholder: `OPENAI_API_KEY=smk:OPENAI_API_KEY`. Agents can read the names and use them. The placeholders are worthless on their own.
 3. **The swap happens on the way out.** Programs are pointed at the safe as their HTTPS proxy. When an HTTPS request to a key's own site (say `api.openai.com`) carries `smk:OPENAI_API_KEY` where a key belongs (an auth header, `?api_key=`, or a place you approved for that key), the safe puts the real key in its place and sends the request on. Every key has a site, so a server that isn't the key's site never gets it. The program never holds the real key, so it can't print it, log it, or send it anywhere else.
-4. **You approve anything sensitive in the safe's own window.** Seeing, replacing or deleting a key, changing where it may be sent, and choosing your passphrase all happen only in the Smokescreen window. The window draws itself pixel by pixel, is hidden from screenshots and screen recording, and on Windows ignores keystrokes and clicks that software generates. The terminal never prints a value. It asks for your passphrase only when you run `smk unlock` yourself, to let programs use keys after a login (handy when you're connected over SSH); it doesn't show what you type, and run by a program instead of typed in a terminal it only opens the window.
+4. **You approve anything sensitive in the safe's own window.** Seeing or deleting a key, changing where it may be sent, and choosing your passphrase all happen only in the Smokescreen window. The window draws itself pixel by pixel, is hidden from screenshots and screen recording, and on Windows ignores keystrokes and clicks that software generates. The terminal never prints a value. It asks for your passphrase only when you run `smk unlock` yourself, to let programs use keys after a login (handy when you're connected over SSH), or `smk rotate NAME`, to replace a key's value there; it doesn't show what you type, and run by a program instead of typed in a terminal it only opens the window.
 
 Nothing to change in your code: it keeps reading `process.env.OPENAI_API_KEY` or `os.environ["OPENAI_API_KEY"]`.
 
@@ -145,7 +145,7 @@ Run the same line again to update; your vault is kept. Options, as environment v
 | `--dry-run` | With any command that adds: check it and show the outcome, changing nothing. |
 | `--clear` | After an import, replace each value in the file with its placeholder. |
 | `smk reveal NAME` | Show a value, in the window, after your passphrase. |
-| `smk rotate NAME` | Replace a value, in the window. |
+| `smk rotate NAME` | Replace a value: your passphrase, then the new value, typed in this terminal (neither shown). Its sites stay the same. Run by a program, it opens the window. |
 | `smk sites NAME` | Change where a key may be sent, in the window. |
 | `smk rm NAME` | Delete a key, in the window. |
 | `smk ui` | Open the window. |
@@ -208,12 +208,12 @@ Tested on Windows. macOS and Linux have most of these protections written but un
 | bind a key to `*.github.io` or `*.co.uk` (anyone's site) | refused: wildcards over public suffixes ([Public Suffix List](https://publicsuffix.org)) |
 | crash the safe to get a dump of its memory | a crash ends it at once, without a crash dump or error report |
 | `smk get`, `smk reveal` | no command prints a value; reveal opens the window and needs your passphrase |
-| run `smk unlock` and type into it, or pipe a passphrase in | refused: it only asks in a terminal a person types in, and otherwise opens the window |
-| guess your passphrase by asking the safe to unlock | each guess takes about a second; after 5 wrong ones the safe waits a minute, twice as long after each further 5, up to an hour |
+| run `smk unlock` or `smk rotate` and type into it, or pipe a passphrase in | refused: they only ask in a terminal a person types in, and otherwise open the window |
+| guess your passphrase by asking the safe to unlock or rotate | each guess takes about a second; after 5 wrong ones the safe waits a minute, twice as long after each further 5, up to an hour |
 | type your passphrase or click buttons in the window | ignored: only physical keyboard and mouse input counts (Windows) |
 | screenshot or screen-record the window | the window is excluded from capture |
 | read the window through accessibility APIs | it exposes no text |
-| replace or delete a key, or change its sites | needs your passphrase, in the window |
+| replace or delete a key, or change its sites | needs your passphrase: in the window, or typed in your own terminal for `smk rotate` |
 | pretend to be the safe to receive a key | `smk` only sends values to a safe that is this same binary and locked (Windows; not yet on macOS and Linux) |
 | swap its own public key into `vault.json` | the safe only encrypts to the key your passphrase proved, and refuses |
 | edit a key's sites in `vault.json` | detected; that key is never used until you fix it |
